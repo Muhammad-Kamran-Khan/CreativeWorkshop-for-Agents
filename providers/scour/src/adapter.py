@@ -288,7 +288,8 @@ def _compose(outer, inner):
 
 # Presentation settings that can extend a shape beyond its geometry.
 _STYLE = {"font-size": 16.0, "stroke": "none", "stroke-width": 1.0, "stroke-linejoin": "miter", "stroke-linecap": "butt",
-          "stroke-miterlimit": 4.0, "stroke-dasharray": "none", "vector-effect": "none", "filter": "none"}
+          "stroke-miterlimit": 4.0, "stroke-dasharray": "none", "vector-effect": "none", "filter": "none",
+          "marker-start": "none", "marker-mid": "none", "marker-end": "none", "overflow": "hidden"}
 _LEAST = {"stroke-width": 0, "stroke-miterlimit": 1}
 _UNITS = {"": 1.0, "px": 1.0, "pt": 96 / 72, "pc": 16.0, "in": 96.0, "cm": 96 / 2.54, "mm": 96 / 25.4, "q": 96 / 101.6}
 
@@ -312,14 +313,16 @@ def _declared(css):
         name, _, value = item.partition(":")
         value, bang, _ = value.partition("!")
         name, value = name.strip().lower(), value.strip()
-        if name != "filter" or "(" not in value:  # a URL fragment is a case-sensitive id
+        if name not in ("filter", "marker", "marker-start", "marker-mid", "marker-end") or "(" not in value:  # a URL fragment is a case-sensitive id
             value = value.lower()
         if name in _LEAST and value not in ("initial", "inherit", "unset", "revert", "revert-layer"):
             size = _length(value)
             if size is None or size < _LEAST[name]:  # renderers skip these, so a setting underneath still counts
                 continue
-        if name in _STYLE and value:
-            (important if bang else plain)[name] = value
+        # "marker" is a CSS shorthand for all three; as an XML attribute it means nothing
+        for key in ("marker-start", "marker-mid", "marker-end") if name == "marker" else (name,):
+            if key in _STYLE and value:
+                (important if bang else plain)[key] = value
     return plain, important
 
 
@@ -401,21 +404,91 @@ _NON_RENDERED = {"defs", "symbol", "clippath", "mask", "pattern", "marker", "lin
 _MAX_USES = 50_000
 
 
+def _view_box(elem):
+    box = [float(n) for n in _NUM_RE.findall(elem.get("viewBox") or "")]
+    return box if len(box) == 4 and box[2] > 0 and box[3] > 0 else None
+
+
+def _fit(box, align, width, height):
+    """The matrix that scales and aligns a viewBox inside a viewport, as preserveAspectRatio says."""
+    sx, sy = width / box[2], height / box[3]
+    align = align or "xMidYMid"
+    if "none" not in align:
+        sx = sy = max(sx, sy) if "slice" in align else min(sx, sy)
+    x, y = (0.0 if f"{axis}Min" in align else 1.0 if f"{axis}Max" in align else 0.5 for axis in ("x", "Y"))
+    return (sx, 0.0, 0.0, sy, (width - box[2] * sx) * x - box[0] * sx, (height - box[3] * sy) * y - box[1] * sy)
+
+
 def _symbol_fit(symbol, use, canvas):
     """How a symbol's viewBox is scaled and aligned inside the <use> that draws it."""
-    box = [float(n) for n in _NUM_RE.findall(symbol.get("viewBox") or "")]
-    if len(box) != 4 or box[2] <= 0 or box[3] <= 0:
+    box = _view_box(symbol)
+    if not box:
         return (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
     size = []
     for name, full in zip(("width", "height"), canvas):
         value = use.get(name) or symbol.get(name) or "100%"
         size.append(full * _f(value) / 100 if value.strip().endswith("%") else _f(value))
-    sx, sy = size[0] / box[2], size[1] / box[3]
-    align = symbol.get("preserveAspectRatio") or "xMidYMid"
-    if "none" not in align:
-        sx = sy = max(sx, sy) if "slice" in align else min(sx, sy)
-    x, y = (0.0 if f"{axis}Min" in align else 1.0 if f"{axis}Max" in align else 0.5 for axis in ("x", "Y"))
-    return (sx, 0.0, 0.0, sy, (size[0] - box[2] * sx) * x - box[0] * sx, (size[1] - box[3] * sy) * y - box[1] * sy)
+    return _fit(box, symbol.get("preserveAspectRatio"), *size)
+
+
+def _vertices(outline):
+    """(role, x, y, angle) for every point of a path that can carry a marker."""
+    found = []
+    for pieces, closed in _path_points(outline)[1]:
+        if not pieces:
+            continue
+        ends = []  # per piece: (start point, end point, angle leaving, angle arriving)
+        for points, sweep in pieces:
+            trace = _trace(points, sweep, ((1.0, 0.0), (0.0, 1.0)))
+            if trace:
+                first, last = trace[0], trace[-1]
+                ends.append((first[:2], last[:2], math.atan2(first[3], first[2]), math.atan2(last[3], last[2])))
+            else:  # no length, so no direction of its own
+                ends.append((points[0], points[0], None, None))
+        for n in range(len(ends) + 1):
+            x, y = ends[n][0] if n < len(ends) else ends[-1][1]
+            before = [e[3] for e in (ends if closed and n == 0 else ends[:n]) if e[3] is not None]
+            after = [e[2] for e in (ends if closed and n == len(ends) else ends[n:]) if e[2] is not None]
+            angles = before[-1:] + after[:1]
+            angle = sum(angles) / len(angles) if angles else 0.0
+            if len(angles) == 2 and abs(angles[0] - angles[1]) > math.pi:
+                angle += math.pi  # bisect the smaller of the two angles
+            turns = [angle]
+            if closed and n in (0, len(ends)):  # SVG bisects here, some renderers use one side only: fit both
+                turns += after[:1] if n == 0 else before[-1:]
+            found.append((x, y, turns))
+    last = len(found) - 1
+    # the first and last vertex of the whole path are start and end, all others are mid
+    return [(role, x, y, angle) for n, (x, y, turns) in enumerate(found)
+            for role, applies in (("start", n == 0), ("mid", 0 < n < last), ("end", n == last)) if applies
+            for angle in turns]
+
+
+def _marker_matrix(marker, role, x, y, angle, stroke_width, em):
+    """Maps a marker's contents onto its vertex, with the viewport size. None if it paints nothing."""
+    width, height = (_length(marker.get(name) or "3", em) for name in ("markerWidth", "markerHeight"))
+    scale = 1.0 if marker.get("markerUnits") == "userSpaceOnUse" else stroke_width
+    if not width or not height or width < 0 or height < 0 or not scale:
+        return None
+    box = _view_box(marker)
+    content = _fit(box, marker.get("preserveAspectRatio"), width, height) if box else _IDENTITY
+    ref = []
+    for name, full, words in (("refX", box[2] if box else width, ("left", "center", "right")),
+                              ("refY", box[3] if box else height, ("top", "center", "bottom"))):
+        value = (marker.get(name) or "0").strip()
+        ref.append(full * words.index(value) / 2 if value in words else _length(value, em, full) or 0.0)
+    a, b, c, d, e, f = content
+    rx, ry = a * ref[0] + c * ref[1] + e, b * ref[0] + d * ref[1] + f
+    orient = (marker.get("orient") or "0").strip()
+    if orient in ("auto", "auto-start-reverse"):
+        turn = angle + (math.pi if orient == "auto-start-reverse" and role == "start" else 0.0)
+    else:
+        number = re.fullmatch(rf"({_NUM_RE.pattern})(deg|rad|grad|turn)?", orient)
+        units = {None: math.pi / 180, "deg": math.pi / 180, "rad": 1.0, "grad": math.pi / 200, "turn": math.tau}
+        turn = float(number[1]) * units[number[2]] if number else 0.0
+    cos, sin = math.cos(turn) * scale, math.sin(turn) * scale
+    placed = _compose((cos, sin, -sin, cos, x, y), (1.0, 0.0, 0.0, 1.0, -rx, -ry))
+    return placed, content, width, height
 
 
 def _canvas(root):
@@ -437,6 +510,45 @@ def _walk(root, media, fixed):
     def filters(value):
         refs = re.findall(r"""url\(\s*['"]?#([^'")\s]+)['"]?\s*\)""", value, re.I)
         return [ids[key] for key in refs if key in ids and ids[key].tag.split("}")[-1].lower() == "filter"]
+
+    @functools.cache
+    def context(elem):  # marker contents inherit other styles, but overflow is not inherited
+        parent = context(parents[elem]) if elem in parents else {**_STYLE, "overflow": "visible"}
+        declared = own(elem)
+        style = dict(_inherit(parent, declared))
+        value = declared.get("overflow")
+        if value == "inherit":
+            style["overflow"] = parent["overflow"]
+        elif value in ("initial", "unset"):
+            style["overflow"] = "visible"
+        elif value in ("revert", "revert-layer") or value is None:
+            style["overflow"] = "hidden" if elem.tag.split("}")[-1].lower() == "marker" else "visible"
+        else:
+            style["overflow"] = value
+        return style
+
+    def markers(outline, matrix, style, drawing):
+        refs = {}
+        for role in ("start", "mid", "end"):
+            found = re.fullmatch(r"""url\(\s*['"]?#([^'")\s]+)['"]?\s*\)""", style[f"marker-{role}"])
+            marker = ids.get(found[1]) if found else None
+            if marker is not None and marker.tag.split("}")[-1] == "marker" and f"#{found[1]}" not in drawing:
+                refs[role] = marker, drawing | {f"#{found[1]}"}
+        for role, x, y, angle in _vertices(outline) if refs else ():
+            if role not in refs:
+                continue
+            marker, inside = refs[role]
+            placed = _marker_matrix(marker, role, x, y, angle, style["stroke-width"], style["font-size"])
+            if not placed:
+                continue
+            if next(uses) > _MAX_USES:
+                raise ValueError(f"this SVG repeats its artwork through markers and <use> more than {_MAX_USES} times, too many to measure")
+            to_vertex, content, width, height = placed
+            if context(marker)["overflow"] in ("visible", "auto"):  # nothing is clipped: measure what is drawn
+                for child in marker:
+                    yield from walk(child, _compose(matrix, _compose(to_vertex, content)), context(marker), inside, ())
+            else:  # clipped to the marker's viewport, which is never smaller than the paint
+                yield _box(0, 0, width, height), "", _compose(matrix, to_vertex), _STYLE
 
     def walk(elem, matrix, style, drawing, active, use=None):
         tag = elem.tag.split("}")[-1].lower()
@@ -460,6 +572,8 @@ def _walk(root, media, fixed):
         for box, relative in active:
             _cover(box, pts, relative)
         yield pts, outline, matrix, style
+        if tag in ("path", "line", "polyline", "polygon", "rect", "circle", "ellipse"):
+            yield from markers(outline, matrix, style, drawing)
 
         for child in elem:
             yield from walk(child, matrix, style, drawing, active)
