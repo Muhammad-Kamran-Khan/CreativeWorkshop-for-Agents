@@ -14,6 +14,8 @@ TABLE_PDF = os.path.join(ROOT, "conformance", "fixtures", "document", "table.pdf
 sys.path.insert(0, os.path.dirname(ADAPTER))
 import adapter  # noqa: E402
 
+LOCK = b"/ID[<00><00>]/Encrypt<</Filter/Standard/V 1/R 2/P -4/O<" + b"00" * 32 + b">/U<" + b"00" * 32 + b">>>"
+
 
 def write_pdf(path, cells):
     """One page of bordered cells: (x, y, width, height, text, quarter turns counterclockwise)."""
@@ -52,6 +54,43 @@ class PdfplumberTests(unittest.TestCase):
         out = subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=lines, capture_output=True,
                              text=True, encoding="utf-8", env=env).stdout
         return [json.loads(line) for line in out.splitlines()]
+
+    def write_pdf(self, content, page=b"", trailer=b""):
+        """A one-page PDF with the given drawing commands."""
+        path = os.path.join(self.tmp, "drawn.pdf")
+        objects = [
+            b"<</Type/Catalog/Pages 2 0 R>>",
+            b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 400]%s/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>" % page,
+            b"<</Length %d>>stream\n%s\nendstream" % (len(content), content),
+            b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+        ]
+        with open(path, "wb") as f:
+            f.write(b"%PDF-1.7\n" + b"".join(b"%d 0 obj\n%s\nendobj\n" % (n, body) for n, body in enumerate(objects, 1))
+                    + b"trailer\n<</Root 1 0 R/Size 6%s>>\n%%%%EOF" % trailer)
+        return path
+
+    def rows(self, path):
+        out = adapter.extract_tables(path, {}, self.tmp)["tables"]
+        with open(out["path"], encoding="utf-8") as f:
+            return [table["rows"] for table in json.load(f)["tables"]]
+
+    def test_bold_text_drawn_twice_is_read_once(self):
+        grid = b"".join(b"%d 100 m %d 160 l S " % (x, x) for x in (50, 150, 250))
+        grid += b"".join(b"50 %d m 250 %d l S " % (y, y) for y in (100, 130, 160))
+        words = ((60, 140, b"Till"), (160, 140, b"Total"), (60, 110, b"Allie"), (160, 110, b"1100"))
+        text = b"".join(b"BT /F1 9 Tf %.2f %d Td (%s) Tj ET " % (x + shift, y, word)
+                        for x, y, word in words for shift in ((0, .4) if y == 140 else (0,)))
+        narrow = text.replace(b"9 Tf 60.00 110", b"9 Tf 40 Tz 60.00 110")
+        self.assertEqual(self.rows(self.write_pdf(grid + narrow)), [[["Till", "Total"], ["Allie", "1100"]]])
+        upright = self.write_pdf(grid + text)
+        self.assertEqual(self.rows(upright), [[["Till", "Total"], ["Allie", "1100"]]])
+        sideways = self.write_pdf(b"0 1 -1 0 400 0 cm " + grid + text, b"/Rotate 90")
+        self.assertEqual(self.rows(sideways), [[["Till", "Total"], ["Allie", "1100"]]])
+
+    def test_locked_pdf_says_what_to_do(self):
+        with self.assertRaisesRegex(ValueError, "document.pdf.decrypt"):
+            adapter.extract_tables(self.write_pdf(b"", trailer=LOCK), {}, self.tmp)
 
     def test_rejects_empty_page_in_nonempty_selection(self):
         response = self.call({"method": "invoke", "params": {
