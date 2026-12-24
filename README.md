@@ -136,6 +136,16 @@ On Windows, replace `bin/cw` with `.\bin\cw.cmd`. To build your own recipe, star
 - **Downloads on demand.** The launcher sets up Python and downloads tools into the project folder as you need them. Some tasks, such as transcribing speech, also download a model. Later runs reuse those downloads.
 - **Batch editing.** Apply a recipe to a whole folder. For example, use [AI background removal](https://imagine-art.github.io/CreativeWorkshop-for-Agents/jobs/remove-image-background.html) on all your product photos at once.
 
+## Star History
+
+<a href="https://www.star-history.com/?repos=imagine-art%2FCreativeWorkshop-for-Agents&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=imagine-art/CreativeWorkshop-for-Agents&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=imagine-art/CreativeWorkshop-for-Agents&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=imagine-art/CreativeWorkshop-for-Agents&type=date&legend=top-left" />
+ </picture>
+</a>
+
 ## Contribute
 
 [Request a new feature](https://github.com/imagine-art/CreativeWorkshop-for-Agents/issues/new?template=utility-request.yml),
@@ -200,16 +210,6 @@ Every utility here exists because these people and projects built it first. Than
 
 <sub>46 pioneers · who built what: [PIONEERS.md](PIONEERS.md)</sub>
 <!-- pioneers:end -->
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=imagine-art%2FCreativeWorkshop-for-Agents&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=imagine-art/CreativeWorkshop-for-Agents&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=imagine-art/CreativeWorkshop-for-Agents&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=imagine-art/CreativeWorkshop-for-Agents&type=date&legend=top-left" />
- </picture>
-</a>
 
 ## License
 
