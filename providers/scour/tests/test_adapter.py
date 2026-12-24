@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 import tempfile
@@ -316,6 +317,71 @@ class TestScourAdapter(unittest.TestCase):
                 # A round cap can end at the corner and reach further than the flat join.
                 ('d="M10 10L50 50L90 10" stroke-linejoin="bevel" stroke-linecap="round"', "5 5 90 50")):
             self.assertCrops(f'<path {attrs} stroke-dasharray="5 8" fill="none" stroke="#000" stroke-width="10"/>', expected)
+
+    def test_crop_keeps_markers(self):
+        arrow = ('<defs><marker id="a" viewBox="0 0 10 10" refY="5" markerWidth="4" markerHeight="4" {}>'
+                 '<path d="M0 0L10 5L0 10z"/></marker></defs>')
+        line = '<path d="M20 50H60" stroke="#000" stroke-width="4" {}/>'
+        end = line.format('marker-end="url(#a)"')
+        both = line.format('marker-start="url(#a)" marker-end="url(#a)"')
+        for body, expected in (
+                (arrow.format("") + end, "20 42 56 16"),
+                (arrow.format('orient="auto-start-reverse"') + both, "4 42 72 16"),
+                (arrow.format('markerUnits="userSpaceOnUse"') + end, "20 48 44 4"),
+                (arrow.format("") + '<g transform="translate(100 50)">' + end + "</g>", "120 92 56 16"),
+                (arrow.format("") + f'<g marker-end="url(#a)">{line.format("")}</g>', "20 42 56 16"),
+                (arrow.format("") + "<style>path{marker:url(#a)}</style>" + line.format(""), "20 42 56 16"),
+                (arrow.format("") + line.format('marker="url(#a)"'), "20 48 40 4"),  # not an SVG attribute
+                (arrow.format("") + line.format('style="stroke:"'), "20 48 40 4")):
+            self.assertCrops(body, expected)
+
+    def test_crop_places_mid_markers_on_the_bisector(self):
+        body = ('<defs><marker id="a" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto">'
+                '<rect width="10" height="10"/></marker></defs><path d="M20 50H60V80" fill="none" marker-mid="url(#a)"/>')
+        self.assertCrops(body, "20 50 47.0711 30")
+
+    def test_markers_look_past_repeated_points_for_the_nearest_directions(self):
+        vertices = adapter._vertices("M20 50H60" + "h0" * 4096 + "V80")
+        self.assertEqual(len(vertices), 4099)
+        self.assertEqual(vertices[0], ("start", 20, 50, 0))
+        self.assertEqual(vertices[-1], ("end", 60, 80, math.pi / 2))
+        self.assertTrue(all(v == ("mid", 60, 50, math.pi / 4) for v in vertices[1:-1]))
+
+    def test_crop_fits_either_angle_where_a_closed_path_joins(self):
+        body = ('<defs><marker id="a" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="2" orient="auto">'
+                '<rect width="10" height="2"/></marker></defs><path d="M20 20H60V60Z" fill="none" marker-start="url(#a)"/>')
+        self.assertCrops(body, "20 10.7612 40 49.2388")
+
+    def test_crop_keeps_marker_paint_outside_its_viewport(self):
+        body = ('<defs><marker id="a" markerUnits="userSpaceOnUse" markerWidth="2" markerHeight="2" {}>'
+                '<rect x="-5" y="-5" width="10" height="10"/></marker></defs>'
+                '<line x1="20" y1="50" x2="60" y2="50" marker-end="url(#a)"/>')
+        self.assertCrops(body.format(""), "20 50 42 2")
+        self.assertCrops(body.format('overflow="visible"'), "20 45 45 10")
+        self.assertCrops(body.format('style="overflow:visible"'), "20 45 45 10")
+        self.assertCrops(body.format('overflow="auto"'), "20 45 45 10")
+
+    def test_marker_overflow_does_not_inherit_from_ancestor(self):
+        body = ('<defs><marker id="a" markerUnits="userSpaceOnUse" markerWidth="2" markerHeight="2">'
+                '<rect x="-5" y="-5" width="10" height="10"/></marker></defs>'
+                '<line x1="20" y1="50" x2="60" y2="50" marker-end="url(#a)"/>')
+        for root in ('viewBox="0 0 100 100" overflow="visible"',
+                     'viewBox="0 0 100 100" style="overflow:visible"'):
+            self.assertCrops(body, "20 50 42 2", root=root)
+        inherited = body.replace('markerHeight="2">', 'markerHeight="2" overflow="inherit">')
+        initial = body.replace('markerHeight="2">', 'markerHeight="2" overflow="initial">')
+        root = 'viewBox="0 0 100 100" overflow="visible"'
+        self.assertCrops(inherited, "20 45 45 10", root=root)
+        self.assertCrops(initial, "20 45 45 10", root=root)
+
+    def test_crop_keeps_markers_on_basic_shapes(self):
+        marker = ('<defs><marker id="a" markerUnits="userSpaceOnUse" markerWidth="2" markerHeight="2" refX="2">'
+                  '<rect x="-5" y="-5" width="10" height="10"/></marker></defs>')
+        for shape, expected in (
+                ('<rect x="20" y="20" width="10" height="10" marker-start="url(#a)"/>', "18 20 12 10"),
+                ('<circle cx="30" cy="30" r="5" marker-start="url(#a)"/>', "23 25 12 10"),
+                ('<ellipse cx="30" cy="30" rx="5" ry="3" marker-start="url(#a)"/>', "23 27 12 6")):
+            self.assertCrops(marker + shape, expected)
 
     def test_colors_in_a_style_block(self):
         with open(self.svg, "w", encoding="utf-8") as f:
