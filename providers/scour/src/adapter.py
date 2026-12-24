@@ -445,17 +445,27 @@ def _vertices(outline):
                 ends.append((first[:2], last[:2], math.atan2(first[3], first[2]), math.atan2(last[3], last[2])))
             else:  # no length, so no direction of its own
                 ends.append((points[0], points[0], None, None))
+        # Carry the nearest direction across zero-length pieces once in each direction.
+        before = [None]
+        for _, _, _, arrival in ends:
+            before.append(arrival if arrival is not None else before[-1])
+        after = [None] * (len(ends) + 1)
+        for n in reversed(range(len(ends))):
+            departure = ends[n][2]
+            after[n] = departure if departure is not None else after[n + 1]
+        if closed:
+            before[0], after[-1] = before[-1], after[0]
         for n in range(len(ends) + 1):
             x, y = ends[n][0] if n < len(ends) else ends[-1][1]
-            before = [e[3] for e in (ends if closed and n == 0 else ends[:n]) if e[3] is not None]
-            after = [e[2] for e in (ends if closed and n == len(ends) else ends[n:]) if e[2] is not None]
-            angles = before[-1:] + after[:1]
+            angles = [a for a in (before[n], after[n]) if a is not None]
             angle = sum(angles) / len(angles) if angles else 0.0
             if len(angles) == 2 and abs(angles[0] - angles[1]) > math.pi:
                 angle += math.pi  # bisect the smaller of the two angles
             turns = [angle]
             if closed and n in (0, len(ends)):  # SVG bisects here, some renderers use one side only: fit both
-                turns += after[:1] if n == 0 else before[-1:]
+                side = after[n] if n == 0 else before[n]
+                if side is not None:
+                    turns.append(side)
             found.append((x, y, turns))
     last = len(found) - 1
     # the first and last vertex of the whole path are start and end, all others are mid

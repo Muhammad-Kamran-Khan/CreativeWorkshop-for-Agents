@@ -1,3 +1,4 @@
+import math
 import os
 import sys
 import tempfile
@@ -338,6 +339,13 @@ class TestScourAdapter(unittest.TestCase):
         body = ('<defs><marker id="a" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="10" orient="auto">'
                 '<rect width="10" height="10"/></marker></defs><path d="M20 50H60V80" fill="none" marker-mid="url(#a)"/>')
         self.assertCrops(body, "20 50 47.0711 30")
+
+    def test_markers_look_past_repeated_points_for_the_nearest_directions(self):
+        vertices = adapter._vertices("M20 50H60" + "h0" * 4096 + "V80")
+        self.assertEqual(len(vertices), 4099)
+        self.assertEqual(vertices[0], ("start", 20, 50, 0))
+        self.assertEqual(vertices[-1], ("end", 60, 80, math.pi / 2))
+        self.assertTrue(all(v == ("mid", 60, 50, math.pi / 4) for v in vertices[1:-1]))
 
     def test_crop_fits_either_angle_where_a_closed_path_joins(self):
         body = ('<defs><marker id="a" markerUnits="userSpaceOnUse" markerWidth="10" markerHeight="2" orient="auto">'
