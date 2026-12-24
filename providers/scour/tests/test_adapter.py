@@ -496,6 +496,63 @@ class TestScourAdapter(unittest.TestCase):
                     if op == "optimize":
                         self.assertEqual(result["props"]["bytes_in"], len(data))
 
+    def assertHolds(self, body, left, top, right, bottom, room=60):
+        """The crop holds this box, which a browser reported for the text, and is not much larger."""
+        x, y, width, height = map(float, adapter._crop_svg(
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">{body}</svg>', 0)[1].split())
+        for gap in (left - x, top - y, x + width - right, y + height - bottom):
+            with self.subTest(body=body, crop=(x, y, x + width, y + height)):
+                self.assertGreaterEqual(gap, -0.01)
+                self.assertLess(gap, room)
+
+    def test_crop_keeps_text(self):
+        self.assertHolds('<rect x="40" y="40" width="20" height="20"/><text x="40" y="80" font-size="16">Hello</text>',
+                         39, 40, 75.5, 83, room=24)
+        text = '<text x="50" y="50" font-size="20" font-family="Verdana" text-anchor="{}">Hello World</text>'
+        for anchor, left in ("start", 50), ("middle", -7.25), ("end", -64.5):
+            self.assertHolds(text.format(anchor), left, 30, left + 114.5, 54)
+        self.assertHolds('<text x="50" y="50" text-anchor="end">\n   some\n   text   \n  </text>', -11.8, 36, 50.6, 53)
+        self.assertHolds('<text x="50" y="50">\u65e5\u672c\u8a9e</text>', 50, 36, 99, 53)
+
+    def test_crop_reads_the_size_of_text_wherever_it_is_set(self):
+        for body in ('<text x="5" y="50" font-size="48">Wide</text>', '<g font-size="48"><text x="5" y="50">Wide</text></g>',
+                     '<text x="5" y="50" style="font: bold 48px/1.2 Arial">Wide</text>',
+                     '<style>.t{font-size:3rem}</style><text class="t" x="5" y="50">Wide</text>',
+                     '<text x="5" y="50" font-size="xxx-large">Wide</text>',
+                     '<text transform="translate(5 50) scale(3)">Wide</text>'):
+            self.assertHolds(body, 5, 7, 107, 60, room=70)
+
+    def test_crop_keeps_comma_separated_letter_rotations(self):
+        svg = '<svg xmlns="http://www.w3.org/2000/svg"><text x="50" y="70" font-size="40" rotate="{}">AW</text></svg>'
+        self.assertEqual(adapter._crop_svg(svg.format("0,90"), 0)[1], adapter._crop_svg(svg.format("0 90"), 0)[1])
+
+    def test_crop_follows_the_parts_of_a_text(self):
+        self.assertHolds('<text x="10" y="20">One<tspan x="10" dy="20">Second line</tspan> tail</text>', 10, 6, 110.1, 43, room=70)
+        self.assertHolds('<text x="10 60 120" y="20 40 60">ABC</text>', 9, 6, 131, 63, room=12)
+        # Browsers start the leftmost letter at x = 50, other viewers the first one.
+        self.assertHolds('<text x="50" y="50">Hello<tspan dx="-60" dy="20">back</tspan></text>', 26, 36, 110, 73)
+        self.assertHolds('<text x="5" y="50" textLength="180">abc</text>', 5, 36, 185, 53, room=10)
+        self.assertHolds('<text x="50" y="50" direction="rtl">hello there</text>', -19, 36, 50, 53, room=130)
+        self.assertHolds('<text x="50" y="10" writing-mode="tb">Down</text>', 41.5, 9, 58.5, 50.1)
+        self.assertHolds('<defs><path id="p" d="M10 80Q95 10 180 80"/></defs><text><textPath href="#p">Along the curve</textPath></text>',
+                         0.6, 30.9, 105.1, 82.9, room=100)
+
+    def test_crop_leaves_room_for_baselines_and_strokes(self):
+        text = '<text x="5" y="50" font-size="30" {}>Agj</text>'
+        self.assertHolds(text.format('dominant-baseline="hanging"'), 4, 44.6, 50, 77.6)
+        self.assertHolds(text.format('dominant-baseline="text-before-edge"'), 4, 50, 50, 83)
+        self.assertHolds(text.format('stroke="red" stroke-width="6"'), 4, 23, 50, 56)
+
+    def test_crop_does_not_move_text_placed_in_percent(self):
+        body = '<text x="50%" y="50%" text-anchor="middle">Centre</text>'
+        self.assertIn('x="100" y="50"', adapter._crop_svg(
+            f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 100">{body}</svg>', 0)[0])
+        self.assertHolds(body, 78.7, 36, 121.3, 53)
+
+    def test_text_that_draws_nothing_does_not_change_the_crop(self):
+        for text in "<text/>", "<text x='90'> </text>", "<defs><text x='90'>unused</text></defs>":
+            self.assertCrops('<rect x="10" y="10" width="20" height="20"/>' + text, "10 10 20 20")
+
     def test_crop_covers_the_whole_arc(self):
         with open(self.svg, "w", encoding="utf-8") as f:
             f.write('<svg xmlns="http://www.w3.org/2000/svg"><path d="M10 50a40 40 0 1080 0a40 40 0 10-80 0z"/></svg>')
