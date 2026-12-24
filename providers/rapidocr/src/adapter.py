@@ -5,7 +5,7 @@ import sys
 
 import fitz
 import numpy as np
-from PIL import Image
+from PIL import ExifTags, Image, ImageOps
 from rapidocr_onnxruntime import RapidOCR
 
 _OCR = None
@@ -16,6 +16,23 @@ def _engine():
     if _OCR is None:
         _OCR = RapidOCR()
     return _OCR
+
+
+def _load(path):
+    """Hand the engine what it misreads as an upright 8-bit image.
+
+    It ignores the EXIF orientation tag, so boxes would not fit what viewers show, reads CMYK as RGBA,
+    and clips 16-bit grey to white.
+    """
+    with Image.open(path) as im:
+        tagged = im.getexif().get(ExifTags.Base.Orientation, 1) != 1
+        if tagged:
+            im = ImageOps.exif_transpose(im)
+        if im.mode == "CMYK":
+            return im.convert("RGB")
+        if im.mode.startswith("I;16"):
+            return Image.fromarray((np.asarray(im) >> 8).astype(np.uint8))
+        return im if tagged else path
 
 
 def _run_ocr(image_input, min_confidence):
@@ -41,7 +58,7 @@ def invoke(params):
         src = params["inputs"]["image"]["path"]
         fmt = str(s.get("format", "json")).lower()
         min_conf = float(s.get("min_confidence", 0.2))
-        items = _run_ocr(src, min_conf)
+        items = _run_ocr(_load(src), min_conf)
         full_text = "\n".join(item["text"] for item in items)
         if fmt == "txt":
             out = os.path.join(out_dir, "ocr.txt")
@@ -75,9 +92,13 @@ def invoke(params):
                     x0 = min(xs) * scale
                     y1 = max(ys) * scale
                     box_h = max(4.0, (max(ys) - min(ys)) * scale)
+                    # OCR boxes are in the displayed page; insert_text wants unrotated coordinates.
                     page.insert_text(
-                        fitz.Point(x0, y1),
+                        fitz.Point(x0, y1) * page.derotation_matrix,
                         item["text"],
+                        rotate=page.rotation,
+                        # Helvetica stores anything beyond Latin-1 as dots.
+                        fontname="helv" if all(ord(c) < 256 for c in item["text"]) else "china-s",
                         fontsize=max(4.0, min(72.0, box_h * 0.85)),
                         render_mode=3,
                     )

@@ -1,7 +1,9 @@
 """fontTools provider: speaks provider-protocol@1 for font conversion, subsetting, inspection, and SVG export."""
+import io
 import json
 import os
 import sys
+import zlib
 
 import fontTools
 from fontTools import subset as ft_subset
@@ -22,6 +24,27 @@ def _name(font, name_id):
         return None
     rec = table.getDebugName(name_id)
     return rec
+
+
+def _postscript_name(family, style):
+    """The name PostScript and PDF use, which must be ASCII. A checksum stands in for letters it cannot hold, so
+    two fonts named in Urdu or Chinese do not end up with the same one."""
+    def safe(text):
+        return "".join(c for c in text if c.isascii() and (c.isalnum() or c == "-"))
+
+    if family.isascii() and style.isascii():
+        return safe(f"{family}-{style}")[:63]
+    checksum = f"{zlib.crc32(f'{family}-{style}'.encode('utf-8')):08x}"
+    return f"{safe(family).strip('-')[:32] or 'Font'}{checksum}-{safe(style).strip('-')[:20] or 'Style'}"
+
+
+def _cff_text(text, fallback):
+    """CFF strings hold Latin-1 only; the name table keeps the real name in full."""
+    try:
+        text.encode("latin-1")
+    except UnicodeEncodeError:
+        return fallback
+    return text
 
 
 def convert_web(inp, s, out_dir):
@@ -51,6 +74,9 @@ def glyphs_to_svg(inp, s, out_dir):
     text = str(s.get("text", "ABC")) or "A"
     with TTFont(inp) as font:
         cmap = font.getBestCmap() or {}
+        missing = "".join(ch for ch in dict.fromkeys(text) if ord(ch) not in cmap)
+        if missing:  # a box would be drawn in their place
+            raise ValueError(f"the font does not have these characters: {missing!r}. Use a font that has them")
         glyph_set = font.getGlyphSet()
         upm = int(font["head"].unitsPerEm) if "head" in font else 1000
         asc = int(font["hhea"].ascent) if "hhea" in font else round(upm * 0.8)
@@ -60,7 +86,7 @@ def glyphs_to_svg(inp, s, out_dir):
         paths = []
         cursor_x = 0
         for ch in text:
-            gname = cmap.get(ord(ch)) or ".notdef"
+            gname = cmap[ord(ch)]
             if gname in glyph_set:
                 pen = SVGPathPen(glyph_set)
                 glyph_set[gname].draw(pen)
@@ -91,12 +117,20 @@ def edit_rename(inp, s, out_dir):
     family = str(s.get("family", "Custom Font")).strip()
     style = str(s.get("style", "Regular")).strip()
     full = f"{family} {style}".strip() if style.lower() != "regular" else family
-    ps = "".join(c for c in f"{family}-{style}" if c.isalnum() or c == "-")[:63]
+    ps = _postscript_name(family, style)
+    unique = "".join(c for c in f"{family}-{style}" if c.isalnum() or c == "-")[:63]
     with TTFont(inp) as font:
         fmt = font.flavor or ("otf" if ("CFF " in font or "CFF2" in font) else "ttf")
         name_table = font["name"]
-        for nid, val in ((1, family), (2, style), (4, full), (6, ps), (16, family), (17, style)):
+        # Drop other platforms and languages too, or some systems keep showing the old name.
+        for nid in (1, 2, 3, 4, 6, 16, 17, 18, 21, 22, 25):
+            name_table.removeNames(nameID=nid)
+        for nid, val in ((1, family), (2, style), (3, unique), (4, full), (6, ps), (16, family), (17, style)):
             name_table.setName(val, nid, 3, 1, 0x409)
+        if "CFF " in font:  # OpenType fonts with PostScript outlines hold a second copy of the names
+            cff = font["CFF "].cff
+            cff.fontNames = [ps]
+            cff[0].FullName, cff[0].FamilyName = _cff_text(full, ps), _cff_text(family, ps)
         out = os.path.join(out_dir, f"renamed.{fmt}")
         font.save(out)
     return {"font": {"path": out, "format": fmt,
@@ -155,7 +189,6 @@ def subset_characters(inp, s, out_dir):
     text = str(s.get("text", "ABC"))
     unicodes = str(s.get("unicodes", "")).strip()
     fmt = s.get("format", "woff2")
-    out = os.path.join(out_dir, f"subset.{fmt}")
     options = ft_subset.Options()
     options.flavor = None if fmt == "ttf" else fmt
     subsetter = ft_subset.Subsetter(options=options)
@@ -164,6 +197,9 @@ def subset_characters(inp, s, out_dir):
         before = len(font.getGlyphOrder())
         subsetter.subset(font)
         after = len(font.getGlyphOrder())
+        if fmt == "ttf" and ("CFF " in font or "CFF2" in font):
+            fmt = "otf"  # the outlines stay as they are, so name the file for what it holds
+        out = os.path.join(out_dir, f"subset.{fmt}")
         ft_subset.save_font(font, out, options)
     return {"font": {"path": out, "format": fmt,
                      "props": {"format": fmt, "glyphs_before": before, "glyphs_after": after,
@@ -183,16 +219,22 @@ def convert_outlines(inp, s, out_dir):
             return {"font": {"path": out, "format": target,
                              "props": {"format": target, "glyphs": glyphs, "converted": False,
                                        "bytes": os.path.getsize(out)}}}
+        if "fvar" in font:
+            from fontTools.varLib import instancer
+            instancer.instantiateVariableFont(font, {}, inplace=True, static=True)
+        if target == "otf" and font.getGlyphOrder()[0] != ".notdef":
+            # CFF requires the first glyph to be named .notdef; reload without names to get it.
+            font["post"].formatType = 3.0
+            buf = io.BytesIO()
+            font.flavor = None
+            font.save(buf)
+            font = TTFont(buf)
         gs = font.getGlyphSet()
         order = font.getGlyphOrder()
-        upm = int(font["head"].unitsPerEm) if "head" in font else 1000
-        cmap = font.getBestCmap() or {}
-        hmtx = dict(font["hmtx"].metrics)
-        asc = int(font["hhea"].ascent) if "hhea" in font else round(upm * 0.8)
-        desc = int(font["hhea"].descent) if "hhea" in font else -round(upm * 0.2)
-        family = _name(font, 1) or "Font"
-        style = _name(font, 2) or "Regular"
-        ps_name = "".join(c for c in f"{family}-{style}" if c.isalnum() or c == "-")[:63] or "Font-Regular"
+        upm = int(font["head"].unitsPerEm)
+        hmtx = font["hmtx"]
+        # Only the outline tables are replaced, so layout, naming and metrics survive.
+        fb = FontBuilder(font=font)
 
         if target == "otf":
             charstrings = {}
@@ -201,11 +243,18 @@ def convert_outlines(inp, s, out_dir):
                 pen = Qu2CuPen(t2, max_err=tol, all_cubic=True)
                 gs[gname].draw(pen)
                 charstrings[gname] = t2.getCharString()
-            fb = FontBuilder(upm, isTTF=False)
-            fb.setupGlyphOrder(order)
-            fb.setupCharacterMap(cmap)
-            fb.setupCFF(psName=ps_name, fontInfo={"FullName": f"{family} {style}"},
+            family = _name(font, 1) or "Font"
+            style = _name(font, 2) or "Regular"
+            ps_name = _postscript_name(family, style) or "Font-Regular"
+            for tag in ("glyf", "loca", "fpgm", "prep", "cvt ", "gasp", "hdmx", "LTSH", "VDMX", "DSIG"):
+                if tag in font:
+                    del font[tag]
+            fb.isTTF = False
+            font.sfntVersion = "OTTO"
+            fb.setupCFF(psName=ps_name, fontInfo={"FullName": _cff_text(f"{family} {style}", ps_name),
+                                                  "FontMatrix": [1 / upm, 0, 0, 1 / upm, 0, 0]},
                         charStringsDict=charstrings, privateDict={})
+            fb.setupMaxp()
         else:
             glyf = {}
             for gname in order:
@@ -213,17 +262,20 @@ def convert_outlines(inp, s, out_dir):
                 pen = Cu2QuPen(tt, max_err=tol, reverse_direction=True)
                 gs[gname].draw(pen)
                 glyf[gname] = tt.glyph()
-            fb = FontBuilder(upm, isTTF=True)
-            fb.setupGlyphOrder(order)
-            fb.setupCharacterMap(cmap)
+            for tag in ("CFF ", "CFF2", "VORG", "DSIG"):
+                if tag in font:
+                    del font[tag]
+            fb.isTTF = True
+            font.sfntVersion = "\x00\x01\x00\x00"
             fb.setupGlyf(glyf)
+            for gname, glyph in font["glyf"].glyphs.items():
+                hmtx[gname] = (hmtx[gname][0], getattr(glyph, "xMin", 0))
+            fb.setupMaxp()
+            post = font["post"]
+            post.formatType, post.extraNames, post.mapping = 2.0, [], {}
 
-        fb.setupHorizontalMetrics(hmtx)
-        fb.setupHorizontalHeader(ascent=asc, descent=desc)
-        fb.setupNameTable({"familyName": family, "styleName": style})
-        fb.setupOS2()
-        fb.setupPost()
-        fb.save(out)
+        font.flavor = None
+        font.save(out)
         glyphs = len(order)
     return {"font": {"path": out, "format": target,
                      "props": {"format": target, "glyphs": glyphs, "converted": True,
@@ -234,12 +286,13 @@ def instance_static(inp, s, out_dir):
     axes_raw = str(s.get("axes", "wght=400")).strip()
     coords = {}
     for pair in axes_raw.split(","):
-        if "=" not in pair:
+        if not pair.strip():
             continue
-        k, v = pair.split("=", 1)
+        k, sep, v = pair.partition("=")
         k = k.strip()
-        if k:
-            coords[k] = float(v.strip())
+        if not sep or not k:
+            raise ValueError(f"axes needs axis=value pairs such as wght=700, got {pair.strip()!r}")
+        coords[k] = float(v.strip())
     with TTFont(inp) as font:
         fmt = "otf" if ("CFF " in font or "CFF2" in font) else "ttf"
         out = os.path.join(out_dir, f"static.{fmt}")
@@ -248,6 +301,9 @@ def instance_static(inp, s, out_dir):
             from fontTools.varLib import instancer
             valid_axes = {a.axisTag for a in font["fvar"].axes}
             filtered = {k: v for k, v in coords.items() if k in valid_axes}
+            unknown = sorted(set(coords) - valid_axes)
+            if unknown and axes_raw != "wght=400":  # the default may name an axis the font lacks
+                raise ValueError(f"the font has no axis {', '.join(unknown)}; it has {', '.join(sorted(valid_axes))}")
             instancer.instantiateVariableFont(font, filtered, inplace=True, static=True)
         font.flavor = None
         font.save(out)

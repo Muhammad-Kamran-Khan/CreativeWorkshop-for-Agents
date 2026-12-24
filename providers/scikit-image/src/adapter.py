@@ -5,14 +5,37 @@ import sys
 
 import numpy as np
 import skimage
+from PIL import ExifTags, Image
 from skimage import color, feature, filters, io, measure, metrics, restoration, transform, util
 
 PROVIDER = "scikit-image"
+# Phones often store a photo sideways with an EXIF orientation tag; these turn it the way viewers show it.
+UPRIGHT = {
+    2: lambda a: a[:, ::-1],
+    3: lambda a: a[::-1, ::-1],
+    4: lambda a: a[::-1],
+    5: lambda a: a.swapaxes(0, 1),
+    6: lambda a: np.rot90(a, 3),
+    7: lambda a: a.swapaxes(0, 1)[::-1, ::-1],
+    8: lambda a: np.rot90(a),
+}
 
 
 def _load_rgb(path):
     arr = io.imread(path)
-    alpha = None
+    alpha = turn = None
+    if arr.ndim == 2 or (arr.ndim == 3 and arr.dtype == np.uint8):
+        with Image.open(path) as im:
+            if im.mode == "CMYK":  # four channels, but the last is black ink, not alpha
+                arr = np.asarray(im.convert("RGB"))
+            elif "transparency" in im.info:
+                if im.format == "PNG" and im.mode in ("L", "I;16"):
+                    # Pillow expands 2/4-bit gray pixels to bytes, but leaves the key unscaled.
+                    scale = {"L;2": 85, "L;4": 17}.get(im.png.im_rawmode, 1)
+                    alpha = arr != im.info["transparency"] * scale
+                else:
+                    arr = np.asarray(im.convert("RGBA"))
+            turn = UPRIGHT.get(im.getexif().get(ExifTags.Base.Orientation))
     if arr.ndim == 2:
         rgb = color.gray2rgb(arr)
     elif arr.shape[2] == 2:
@@ -23,15 +46,24 @@ def _load_rgb(path):
         rgb = arr[:, :, :3]
     else:
         rgb = arr[:, :, :3]
+    if turn:
+        rgb, alpha = turn(rgb), None if alpha is None else turn(alpha)
     return util.img_as_float(rgb), None if alpha is None else util.img_as_float(alpha)
 
 
-def _save_png(arr, alpha, out_dir, name="image"):
+def _profile(path):
+    """The colour profile to keep with the result. Only an RGB one describes the pixels these filters return."""
+    with Image.open(path) as im:
+        icc = im.info.get("icc_profile")
+    return icc if icc and icc[16:20] == b"RGB " else None
+
+
+def _save_png(arr, alpha, out_dir, name="image", icc=None):
     if alpha is not None:
         arr = np.dstack([arr, alpha])
     u8 = util.img_as_ubyte(np.clip(arr, 0.0, 1.0))
     out = os.path.join(out_dir, f"{name}.png")
-    io.imsave(out, u8, check_contrast=False)
+    Image.fromarray(u8).save(out, icc_profile=icc)
     h, w = u8.shape[:2]
     return {"image": {"path": out, "format": "png", "props": {"width": int(w), "height": int(h), "format": "png"}}}
 
@@ -74,7 +106,7 @@ def filter_denoise(inp, s, out_dir):
                                            fast_mode=True, patch_size=5, patch_distance=6, channel_axis=-1)
     else:
         res = restoration.denoise_tv_chambolle(rgb, weight=max(0.01, strength), channel_axis=-1)
-    return _save_png(res, alpha, out_dir)
+    return _save_png(res, alpha, out_dir, icc=_profile(inp))
 
 
 def filter_edge_detect(inp, s, out_dir):
@@ -116,21 +148,25 @@ def geometry_perspective(inp, s, out_dir):
     if alpha is not None:
         rgb = np.dstack([rgb, alpha])
     warped = transform.warp(rgb, tform, output_shape=(out_h, out_w), preserve_range=True)
-    return _save_png(warped, None, out_dir)
+    return _save_png(warped, None, out_dir, icc=_profile(inp))
 
 
 def analyze_compare(inp, s, out_dir):
-    rgb1, _ = _load_rgb(inp)
+    rgb1, alpha1 = _load_rgb(inp)
     ref_path = str(s.get("reference") or "").strip()
-    rgb2, _ = _load_rgb(ref_path) if ref_path else (rgb1, None)
+    rgb2, alpha2 = _load_rgb(ref_path) if ref_path else (rgb1, alpha1)
+    if any(a is not None and a.min() < 1 for a in (alpha1, alpha2)):
+        # compare what is visible: alpha itself, and colour weighted by it
+        rgb1, rgb2 = (np.dstack([c, np.ones(c.shape[:2])]) if a is None else np.dstack([c * a[..., None], a])
+                      for c, a in ((rgb1, alpha1), (rgb2, alpha2)))
     if rgb2.shape[:2] != rgb1.shape[:2]:
         rgb2 = transform.resize(rgb2, rgb1.shape[:2], anti_aliasing=True, preserve_range=True)
     mse = float(metrics.mean_squared_error(rgb1, rgb2))
     psnr = float(metrics.peak_signal_noise_ratio(rgb1, rgb2, data_range=1.0)) if mse > 0 else 100.0
     win = min(7, rgb1.shape[0], rgb1.shape[1])
-    if win % 2 == 0:
-        win = max(3, win - 1)
-    ssim = float(metrics.structural_similarity(rgb1, rgb2, data_range=1.0, channel_axis=-1, win_size=win))
+    win -= 1 - win % 2  # odd, and no larger than the image
+    ssim = float(metrics.structural_similarity(rgb1, rgb2, data_range=1.0, channel_axis=-1, win_size=win,
+                                               use_sample_covariance=win > 1))  # one pixel has no sample variance
     report = {
         "ssim": round(ssim, 6),
         "psnr_db": round(psnr, 4),

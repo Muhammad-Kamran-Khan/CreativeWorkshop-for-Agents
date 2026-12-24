@@ -55,6 +55,35 @@ class FontToolsTests(unittest.TestCase):
             self.assertNotIn("fvar", static)
             self.assertEqual(static["OS/2"].usWeightClass, 700)
 
+    def test_static_instance_rejects_unusable_axes(self):
+        path = os.path.join(self.tmp, "variable.ttf")
+        with TTFont(FONT) as font:
+            builder = FontBuilder(font=font)
+            builder.setupFvar([("wdth", 50, 100, 150, "Width")], [])
+            builder.setupGvar({})
+            builder.save(path)
+        for axes, message in (("WDTH=80", "no axis WDTH"), ("wdth:80", "axis=value"), ("80", "axis=value")):
+            with self.subTest(axes=axes):
+                response = self.invoke("font.instance.static@1", path, {"axes": axes})
+                self.assertIn(message, response["error"]["message"])
+        self.assertIn("result", self.invoke("font.instance.static@1", path))
+
+    def test_outline_conversion_keeps_names_metrics_and_features(self):
+        path = os.path.join(self.tmp, "featured.ttf")
+        with TTFont(FONT) as font:
+            font["name"].setName("Test license", 13, 3, 1, 0x409)
+            first = font.getGlyphOrder()[1]
+            FontBuilder(font=font).addOpenTypeFeatures(f"feature kern {{ pos {first} {first} -20; }} kern;")
+            font.save(path)
+            ascent = font["OS/2"].usWinAscent
+        for target in ("otf", "ttf"):
+            path = self.invoke("font.convert.outlines@1", path, {"target": target})["result"]["outputs"]["font"]["path"]
+            with TTFont(path) as converted:
+                self.assertEqual("CFF " in converted, target == "otf")
+                self.assertIn("GPOS", converted)
+                self.assertEqual(converted["name"].getDebugName(13), "Test license")
+                self.assertEqual(converted["OS/2"].usWinAscent, ascent)
+
     def test_coverage_lists_every_codepoint(self):
         path = os.path.join(self.tmp, "many.ttf")
         with TTFont(FONT) as font:
@@ -65,6 +94,62 @@ class FontToolsTests(unittest.TestCase):
             report = json.load(f)
         self.assertEqual(len(report["codepoints_hex"]), report["codepoint_count"])
         self.assertEqual(report["sample_checked"], "ABC")
+
+    def test_subset_of_an_otf_font_is_named_otf(self):
+        otf = self.invoke("font.convert.outlines@1", settings={"target": "otf"})["result"]["outputs"]["font"]["path"]
+        for source, expected in ((otf, "otf"), (FONT, "ttf")):
+            font = self.invoke("font.subset.characters@1", source, {"text": "A", "format": "ttf"})["result"]["outputs"]["font"]
+            self.assertEqual((font["format"], os.path.splitext(font["path"])[1]), (expected, f".{expected}"))
+
+    def test_rename_leaves_no_old_names(self):
+        path = os.path.join(self.tmp, "localized.ttf")
+        with TTFont(FONT) as font:
+            font["name"].setName("Old Name", 1, 1, 0, 0)
+            font["name"].setName("Old Name", 4, 3, 1, 0x411)
+            for name_id in (3, 21, 25):
+                font["name"].setName("Old Name", name_id, 3, 1, 0x409)
+            font.save(path)
+        renamed = self.invoke("font.edit.rename@1", path, {"family": "New", "style": "Bold"})["result"]["outputs"]["font"]
+        with TTFont(renamed["path"]) as font:
+            names = {r.toUnicode() for r in font["name"].names if r.nameID in (1, 3, 4, 21, 25)}
+        self.assertEqual(names, {"New", "New Bold", "New-Bold"})
+
+    def test_rename_reaches_the_names_inside_postscript_outlines(self):
+        otf = self.invoke("font.convert.outlines@1", settings={"target": "otf"})["result"]["outputs"]["font"]["path"]
+        for family, ps, full, inner in (
+                ("New", "New-Bold", "New Bold", "New"),
+                ("Zo\u00eb Sans", "ZoSans7eceb023-Bold", "Zo\u00eb Sans Bold", "Zo\u00eb Sans"),
+                ("\u062e\u0648\u0634", "Font80d781c8-Bold", "Font80d781c8-Bold", "Font80d781c8-Bold")):
+            with self.subTest(family=family):
+                renamed = self.invoke("font.edit.rename@1", otf, {"family": family, "style": "Bold"})
+                with TTFont(renamed["result"]["outputs"]["font"]["path"]) as font:
+                    cff = font["CFF "].cff
+                    self.assertEqual((cff.fontNames, cff[0].FullName, cff[0].FamilyName), ([ps], full, inner))
+                    self.assertEqual(font["name"].getDebugName(6), ps)
+                    self.assertEqual(font["name"].getDebugName(1), family)
+                    self.assertEqual(len(cff[0].CharStrings), len(font.getGlyphOrder()))
+
+    def test_postscript_names_are_valid_and_tell_fonts_apart(self):
+        named = [("\u6b22\u8fce", "Regular"), ("\u4f60\u597d", "Regular"), ("New", "\u7c97\u4f53"), ("New", "Regular"),
+                 ("\u0416-1", "\u041a\u0443\u0440\u0441\u0438\u0432"), ("\u0416" * 200, "Bold" * 40)]
+        found = set()
+        for family, style in named:
+            renamed = self.invoke("font.edit.rename@1", settings={"family": family, "style": style})
+            with TTFont(renamed["result"]["outputs"]["font"]["path"]) as font:
+                ps, unique = (font["name"].getDebugName(i) for i in (6, 3))
+            self.assertRegex(ps, r"^[A-Za-z0-9][A-Za-z0-9-]{0,62}$")
+            found.add((ps, unique))
+        self.assertEqual(len({ps for ps, _ in found}), len(named))
+        self.assertEqual(len({unique for _, unique in found}), len(named))
+
+    def test_fonts_named_in_another_script_can_change_outlines(self):
+        path = self.invoke("font.edit.rename@1", settings={"family": "\u6b22\u8fce", "style": "Regular"})
+        for target in ("otf", "ttf"):
+            path = path["result"]["outputs"]["font"]["path"]
+            path = self.invoke("font.convert.outlines@1", path, {"target": target})
+            with TTFont(path["result"]["outputs"]["font"]["path"]) as font:
+                self.assertEqual(font["name"].getDebugName(1), "\u6b22\u8fce")
+                self.assertTrue(font["name"].getDebugName(6).isascii())
 
     def test_metadata_coverage_rename_subset_and_svg(self):
         meta = self.invoke("font.inspect.metadata@1")["result"]["outputs"]["metadata"]
@@ -83,6 +168,8 @@ class FontToolsTests(unittest.TestCase):
         svg = self.invoke("font.convert.glyphs-to-svg@1", settings={"text": "AB"})["result"]["outputs"]["vector"]
         with open(svg["path"], encoding="utf-8") as f:
             self.assertIn("<path", f.read())
+        boxes = self.invoke("font.convert.glyphs-to-svg@1", settings={"text": "A\u4f60B\u597d"})
+        self.assertIn("does not have these characters: '\u4f60\u597d'", boxes["error"]["message"])
 
         static = self.invoke("font.instance.static@1", settings={"axes": "wght=600"})["result"]["outputs"]["font"]
         self.assertTrue(os.path.isfile(static["path"]))

@@ -37,12 +37,12 @@ class BarcodeTests(unittest.TestCase):
             self.assertIn("<svg", f.read())
         self.assertEqual(vec["props"]["symbology"], "code128")
 
-    def invoke(self, text):
+    def invoke(self, text, symbology="code128"):
         path = os.path.join(self.tmp, "input.txt")
         with open(path, "w", encoding="utf-8") as f:
             f.write(text)
         return self.call({"method": "invoke", "params": {
-            "capability": "design.code.barcode@1", "settings": {},
+            "capability": "design.code.barcode@1", "settings": {"symbology": symbology},
             "inputs": {"text": {"path": path, "format": "txt"}}, "output_dir": self.tmp,
         }})[0]
 
@@ -58,10 +58,33 @@ class BarcodeTests(unittest.TestCase):
     def test_blank_file_gives_a_clear_error(self):
         self.assert_empty_input_error("  \n")
 
+    def test_wrong_check_digit_or_extra_digits_are_rejected(self):
+        for symbology, good in (("ean13", "4006381333931"), ("ean8", "96385074"), ("upca", "036000291452")):
+            wrong = good[:-1] + str((int(good[-1]) + 1) % 10)
+            for text in (wrong, good + "5"):
+                res = self.invoke(text, symbology)
+                self.assertIn(good, res.get("error", {}).get("message", ""), (text, res))
+            for text in (good, good[:-1]):
+                self.assertEqual(self.invoke(text, symbology)["result"]["outputs"]["vector"]["props"]["code"], good)
+
     def test_normal_code_still_produces_svg(self):
         vec = self.invoke("SKU-12345\n")["result"]["outputs"]["vector"]
         with open(vec["path"], encoding="utf-8") as f:
             self.assertIn("<svg", f.read())
+
+    def test_code39_encodes_only_the_input(self):
+        path = os.path.join(self.tmp, "code39.txt")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("ABC123")
+        vec = self.call({"method": "invoke", "params": {
+            "capability": "design.code.barcode@1", "settings": {"symbology": "code39"},
+            "inputs": {"text": {"path": path, "format": "txt"}}, "output_dir": self.tmp,
+        }})[0]["result"]["outputs"]["vector"]
+        self.assertEqual(vec["props"]["code"], "ABC123")
+
+    def test_byte_order_mark_is_ignored(self):
+        vec = self.invoke("\ufeffSKU-12345\n")["result"]["outputs"]["vector"]
+        self.assertEqual(vec["props"]["code"], "SKU-12345")
 
 
 if __name__ == "__main__":

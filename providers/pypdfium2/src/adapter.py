@@ -33,7 +33,7 @@ def extract_text(inp, s, out_dir):
             page = pdf[idx]
             tp = page.get_textpage()
             try:
-                chunks.append(tp.get_text_bounded().strip())
+                chunks.append(tp.get_text_bounded().replace("\r\n", "\n").strip())  # PDFium ends lines with CRLF
             finally:
                 tp.close()
                 page.close()
@@ -41,7 +41,7 @@ def extract_text(inp, s, out_dir):
         pdf.close()
     text = "\n\n".join(chunks) + "\n"
     out = os.path.join(out_dir, "extracted.txt")
-    with open(out, "w", encoding="utf-8") as f:
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
     return {"text": {"path": out, "format": "txt", "props": {"pages": len(indices), "characters": len(text)}}}
 
@@ -54,6 +54,7 @@ def render_pages(inp, s, out_dir):
 
     pdf = pdfium.PdfDocument(inp)
     try:
+        pdf.init_forms()  # without this PDFium leaves filled form fields blank
         total = len(pdf)
         if total == 0:
             raise ValueError("PDF has no pages")
@@ -87,6 +88,9 @@ def render_pages(inp, s, out_dir):
 
     ext = "jpg" if fmt == "jpeg" else fmt
     out = os.path.join(out_dir, f"page.{ext}")
+    if fmt == "jpeg" and max(final.size) > 65500:
+        raise ValueError(f"{final.width}x{final.height} is over JPEG's 65500 pixel limit; "
+                         "use format png, a lower dpi or a single page")
     final.save(out, fmt.upper())
     return {"image": {"path": out, "format": fmt,
                       "props": {"width": final.width, "height": final.height, "dpi": dpi,

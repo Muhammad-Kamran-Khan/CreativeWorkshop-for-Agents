@@ -37,6 +37,28 @@ class SegnoTests(unittest.TestCase):
             self.assertIn("<svg", f.read())
         self.assertGreater(vec["props"]["width"], 50)
 
+    def test_short_text_is_not_a_micro_qr(self):
+        with open(self.txt, "w", encoding="utf-8") as f:
+            f.write("12345")
+        vec = self.call({"method": "invoke", "params": {
+            "capability": "design.code.qr@1", "settings": {},
+            "inputs": {"text": {"path": self.txt, "format": "txt"}}, "output_dir": self.tmp,
+        }})[0]["result"]["outputs"]["vector"]
+        self.assertEqual(vec["props"]["version"], "1")
+
+    def test_byte_order_mark_is_not_encoded(self):
+        def svg(encoding):
+            with open(self.txt, "w", encoding=encoding) as f:
+                f.write("https://example.com\n")
+            path = self.call({"method": "invoke", "params": {
+                "capability": "design.code.qr@1", "settings": {},
+                "inputs": {"text": {"path": self.txt, "format": "txt"}}, "output_dir": self.tmp,
+            }})[0]["result"]["outputs"]["vector"]["path"]
+            with open(path, encoding="utf-8") as f:
+                return f.read()
+
+        self.assertEqual(svg("utf-8-sig"), svg("utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

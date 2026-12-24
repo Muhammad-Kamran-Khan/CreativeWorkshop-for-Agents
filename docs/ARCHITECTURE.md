@@ -528,6 +528,10 @@ Pipes pass references, not bytes, so chains are cheap and cached.
 Contributor and operator commands sit beside them: `cw add`, `cw remove` (install providers),
 `cw new` (scaffold a machine), `cw expand`, `cw validate`.
 
+*Status:* the CLI has `search`, `describe`, `plan`, `run`, `inspect` and `add`. `cw remove`,
+`cw new`, `cw expand`, piping one `cw run` into another, `--auto-convert` and the SDK below are
+not built yet. To validate, run `.venv/bin/python tools/validate.py`.
+
 **Python / TypeScript SDK**: generated from `spec/`, always complete and typed
 ```python
 import creative_workshop as cw
@@ -871,7 +875,8 @@ A broken experimental provider never blocks anything else.
 5. License and security scan: SBOM, CVEs, pinned digests.
 6. Naming lint.
 
-**Contributing.** `cw new provider <name>` scaffolds a folder. The PR touches only that folder.
+**Contributing.** Create the folder by following
+[Wrapping any repository as a provider](guides/adding-a-provider.md).
 A contributor never needs to understand the rest of the system.
 
 **Licensing**

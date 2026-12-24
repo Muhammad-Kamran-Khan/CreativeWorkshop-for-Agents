@@ -23,7 +23,7 @@ async function check() {
     for (const mode of ["first", "windows", "local"]) {
       await page.locator(`[data-mode="${mode}"]`).first().click();
       for (const code of await working.locator("pre").allTextContents()) {
-        assert.match(code, / (run [\w.-]+ [\w.-]+\.\w+|describe document\.pdf\.(en|de)crypt)$/, code);
+        assert.match(code, / (run [\w.-]+ [\w.-]+\.\w+(?: --[\w-]+ [\w.-]+\.\w+)*|describe document\.pdf\.(en|de)crypt)$/, code);
       }
     }
     await working.evaluateAll(rows => rows.forEach(row => row.open = false));
@@ -80,6 +80,21 @@ async function check() {
       assert.ok(code.endsWith(`run ${id} ${file}`), code);
     }
 
+    await page.fill("#q", "video.audio.replace");
+    const replaceAudio = page.locator('details[data-id="video.audio.replace"][open]');
+    for (const mode of ["first", "windows", "local", "ai"]) {
+      await replaceAudio.locator(`[data-mode="${mode}"]`).click();
+      const code = await replaceAudio.locator("pre").textContent();
+      assert.match(code, mode === "ai" ? /voice\.wav as the audio input/ :
+        /run video\.audio\.replace clip\.mp4 --audio voice\.wav$/);
+    }
+    await replaceAudio.locator('[data-mode="local"]').click();
+    assert.match(await replaceAudio.locator(".detail p").textContent(), /clip\.mp4 and voice\.wav/);
+    const reference = await page.request.get("http://127.0.0.1:8765/reference.html");
+    const article = (await reference.text()).split("</article>").find(markup =>
+      markup.includes('<article id="video.audio.replace">'));
+    assert.match(article, /<code>--audio<\/code> Audio file \(required\)/);
+
     await page.click("#clear-filters");
     await page.getByRole("button", { name: "PNG to JPG" }).click();
     await page.locator("summary").first().click();
@@ -115,6 +130,42 @@ async function check() {
     assert.equal(await page.locator("details").count(), 1);
     await page.unroute("**/data/utilities.json");
 
+    const copyBtn = page.locator("details[open] .copy");
+    const command = await page.locator("details[open] pre").textContent();
+    const hasFocus = () => copyBtn.evaluate(button => document.activeElement === button);
+    await page.evaluate(() => {
+      window.copied = [];
+      navigator.clipboard.writeText = text => new Promise((resolve, reject) => {
+        window.copied.push(text);
+        window.finishCopy = resolve;
+        window.denyCopy = reject;
+      });
+    });
+    await copyBtn.focus();
+    await page.keyboard.press("Enter");
+    assert.ok(await hasFocus());
+    await page.keyboard.press("Space");
+    await page.evaluate(() => window.finishCopy());
+    assert.equal(await copyBtn.textContent(), "Copied");
+    assert.ok(await hasFocus());
+    await page.keyboard.press("Enter");
+    assert.deepEqual(await page.evaluate(() => window.copied), [command]);
+    await page.locator("details[open] .copy:not([aria-disabled])").waitFor();
+    assert.equal(await copyBtn.textContent(), "Copy");
+    assert.ok(await hasFocus());
+
+    await page.keyboard.press("Space");
+    await page.evaluate(() => window.denyCopy());
+    assert.equal(await copyBtn.textContent(), "Copy manually");
+    assert.equal(await page.evaluate(() => getSelection().toString()), command);
+    assert.ok(await hasFocus());
+    await page.keyboard.press("Shift+Tab");
+    const movedTo = await page.evaluateHandle(() => document.activeElement);
+    assert.ok(!await hasFocus());
+    await page.locator("details[open] .copy:not([aria-disabled])").waitFor();
+    assert.ok(await movedTo.evaluate(el => el !== document.body && el === document.activeElement));
+    assert.deepEqual(await page.evaluate(() => window.copied), [command, command]);
+
     assert.equal(await page.getByRole("heading", { level: 1 }).count(), 1);
     await page.emulateMedia({ forcedColors: "active" });
     await page.click('[data-mode="windows"]');
@@ -135,6 +186,17 @@ async function check() {
       for (const [el, size] of sizes) el.style.fontSize = size * 2 + "px";
     });
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+
+    await page.setViewportSize({ width: 375, height: 800 });
+    await page.goto("http://127.0.0.1:8765/jobs/add-subtitles-to-video.html");
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+    assert.equal(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(11, 11, 12)");
+    assert.ok(await page.locator(".brand img").evaluate(image => image.naturalWidth > 0));
+    await page.locator("main").getByRole("link", { name: "All common jobs" }).click();
+    await page.getByRole("heading", { level: 1, name: "Common jobs" }).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 375);
+    await page.locator("main").getByRole("link", { name: "Search all tools" }).click();
+    await page.waitForSelector("#browse");
 
     assert.deepEqual(errors, []);
   } finally {

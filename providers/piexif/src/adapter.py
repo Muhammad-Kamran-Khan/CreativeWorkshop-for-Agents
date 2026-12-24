@@ -3,6 +3,7 @@ import io
 import json
 import os
 import shutil
+import struct
 import sys
 
 import fitz
@@ -11,7 +12,7 @@ import piexif
 from mutagen.easyid3 import EasyID3
 from mutagen.id3 import COMM, TCOP, TIT2, TPE1
 from mutagen.wave import RiffFile
-from PIL import ExifTags, Image, ImageOps, PngImagePlugin
+from PIL import ExifTags, Image, ImageOps, JpegImagePlugin, PngImagePlugin
 
 EasyID3.RegisterTXXXKey("description", "Description")
 
@@ -50,14 +51,18 @@ def _read_metadata(src):
                     continue
                 tags[str(k)] = _json_safe(v)
             exif_bytes = im.info.get("exif")
-            if exif_bytes:
+            # TIFF keeps these tags in the file's own header, not in an EXIF block
+            exif_source = exif_bytes or (src if im.format == "TIFF" else None)
+            if exif_source:
                 try:
-                    raw = piexif.load(exif_bytes)
+                    raw = piexif.load(exif_source)
                     exif_out = {}
                     for ifd in ("0th", "Exif", "GPS", "1st"):
                         table = piexif.TAGS.get(ifd, {})
                         for tag_id, val in raw.get(ifd, {}).items():
                             name = table.get(tag_id, {}).get("name", str(tag_id))
+                            if name in ("StripOffsets", "StripByteCounts", "TileOffsets", "TileByteCounts", "ColorMap"):
+                                continue  # pixel layout tables, not metadata
                             exif_out[f"{ifd}.{name}"] = _json_safe(val)
                     if exif_out:
                         tags["exif"] = exif_out
@@ -112,6 +117,14 @@ def _strip_metadata(src, out_dir, keep_icc, keep_orientation):
             save_kwargs = {}
             if icc:
                 save_kwargs["icc_profile"] = icc
+            # Without these, Pillow re-encodes at its default quality and visibly degrades the image.
+            if im.format == "JPEG":
+                save_kwargs["qtables"] = im.quantization
+                save_kwargs["subsampling"] = JpegImagePlugin.get_sampling(im)
+            elif im.format == "WEBP":
+                with open(src, "rb") as f:
+                    lossless = b"VP8L" in f.read()
+                save_kwargs.update({"lossless": True, "exact": True} if lossless else {"quality": 95})
             fmt = "JPEG" if ext in ("jpg", "jpeg") else (im.format or "PNG")
             if fmt == "JPEG" and clean.mode not in ("RGB", "L", "CMYK"):
                 clean = clean.convert("RGB")
@@ -135,6 +148,9 @@ def _strip_metadata(src, out_dir, keep_icc, keep_orientation):
         if audio is None:
             raise ValueError("unrecognized audio file")
         audio.delete()
+        if getattr(audio, "pictures", None):  # FLAC keeps artwork outside its tags
+            audio.clear_pictures()
+            audio.save()
         if ext == "wav":
             with open(out, "r+b") as f:
                 for chunk in reversed(RiffFile(f).root.subchunks()):
@@ -145,6 +161,90 @@ def _strip_metadata(src, out_dir, keep_icc, keep_orientation):
     raise ValueError(f"cannot strip metadata from .{ext} files")
 
 
+def _clear_replaced_text(data, order, first, changed):
+    """Erase only the old text. Other tags, thumbnails and pixel strips can share its storage."""
+    sizes = {3: 2, 4: 4, 5: 8, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8, 13: 4}
+    pending, seen = [first], set()
+    protected, replaced = [(0, 8)], []
+    while pending:
+        start = pending.pop()
+        if not start or start in seen:
+            continue
+        seen.add(start)
+        count, = struct.unpack_from(order + "H", data, start)
+        end = start + 2 + 12 * count
+        pending.append(struct.unpack_from(order + "I", data, end)[0])
+        protected.append((start, end + 4))
+        image = {}
+        for pos in range(start + 2, end, 12):
+            tag, kind, items, offset = struct.unpack_from(order + "HHII", data, pos)
+            length = items * sizes.get(kind, 1)
+            at = offset if length > 4 else pos + 8
+            if start == first and tag in changed and kind in (2, 129):
+                if length <= 4:
+                    data[at:at + 4] = bytes(4)
+                elif at < 8 or at + length > len(data) or (at < end + 4 and at + length > first):
+                    raise ValueError("invalid EXIF text offset")
+                else:
+                    replaced.append((at, at + length))
+            elif length > 4:
+                protected.append((at, at + length))
+            # SubIFDs, Exif, GPS, Interoperability and the offset/count pairs below.
+            if tag in (330, 34665, 34853, 40965, 273, 279, 324, 325, 513, 514) and kind in (3, 4, 13):
+                values = struct.unpack_from(order + str(items) + ("H" if kind == 3 else "I"), data, at)
+                if tag in (330, 34665, 34853, 40965):
+                    pending.extend(values)
+                else:
+                    image[tag] = values
+        for offsets, lengths in ((273, 279), (324, 325), (513, 514)):
+            for at, length in zip(image.get(offsets, ()), image.get(lengths, ())):
+                protected.append((at, at + length))
+    for start, end in replaced:
+        if not any(start < stop and end > begin for begin, stop in protected):
+            data[start:end] = bytes(end - start)
+
+
+def _exif_with_tags(exif, tags):
+    """Set text tags in an EXIF block, or in a whole TIFF file, which has the same layout, and keep everything else in it.
+
+    The main tag list is copied to the end with the new tags in it. Nothing else moves or is decoded, so unusual
+    value types, unknown tags and camera maker notes stay as they were. Replaced text is blanked.
+    """
+    if not exif:
+        exif = b"II*\0\x08\0\0\0" + bytes(6)
+    data = bytearray(exif.removeprefix(b"Exif\0\0"))
+    try:
+        order = {b"II*\0": "<", b"MM\0*": ">"}[bytes(data[:4])]
+        start, = struct.unpack_from(order + "I", data, 4)
+        if start < 8:
+            raise ValueError("invalid EXIF directory offset")
+        count, = struct.unpack_from(order + "H", data, start)
+        end = start + 2 + 12 * count
+        following = struct.unpack_from(order + "4s", data, end)[0]
+        entries = {struct.unpack_from(order + "H", data, pos)[0]: bytes(data[pos:pos + 12])
+                   for pos in range(start + 2, end, 12)}
+        if len(entries) != count:
+            raise ValueError("duplicate EXIF tags")
+        if tags.keys() & entries.keys():
+            _clear_replaced_text(data, order, start, tags)
+    except (KeyError, struct.error) as exc:
+        raise ValueError("cannot safely edit this photo's unreadable EXIF data") from exc
+    data += bytes(len(data) % 2)
+    for tag, text in tags.items():
+        value = text.encode("utf-8") + b"\0"
+        field = value.ljust(4, b"\0")
+        if len(value) > 4:
+            field = struct.pack(order + "I", len(data))
+            data += value + bytes(len(value) % 2)
+        entries[tag] = struct.pack(order + "HHI", tag, 2, len(value)) + field
+    listing = struct.pack(order + "H", len(entries)) + b"".join(entries[tag] for tag in sorted(entries)) + following
+    if len(entries) == count:
+        data[start:end + 4] = listing
+        return b"Exif\0\0" + bytes(data)
+    struct.pack_into(order + "I", data, 4, len(data))
+    return b"Exif\0\0" + bytes(data) + listing
+
+
 def _write_jpeg_exif(src, out, exif):
     clean = io.BytesIO()
     piexif.remove(os.fspath(src), clean)
@@ -152,6 +252,8 @@ def _write_jpeg_exif(src, out, exif):
     offset = 2
     if data[2:4] == b"\xff\xe0":
         offset = 4 + int.from_bytes(data[4:6], "big")
+    if len(exif) > 65533:
+        raise ValueError("this photo's metadata already fills the space a JPEG allows, so nothing can be added to it")
     app1 = b"\xff\xe1" + (len(exif) + 2).to_bytes(2, "big") + exif
     with open(out, "wb") as f:
         f.writelines((data[:offset], app1, data[offset:]))
@@ -187,25 +289,34 @@ def _write_metadata(src, out_dir, s):
     if ext in ("jpg", "jpeg", "webp", "tif", "tiff"):
         with Image.open(src) as im:
             _require_single_frame(im)
-            try:
-                exif_dict = piexif.load(im.info.get("exif", b"")) if im.info.get("exif") else {"0th": {}, "Exif": {}, "GPS": {}, "1st": {}}
-            except Exception:
-                exif_dict = {"0th": {}, "Exif": {}, "GPS": {}, "1st": {}}
-            if author:
-                exif_dict["0th"][piexif.ImageIFD.Artist] = author.encode("utf-8")
-            if copyright_str:
-                exif_dict["0th"][piexif.ImageIFD.Copyright] = copyright_str.encode("utf-8")
-            if description:
-                exif_dict["0th"][piexif.ImageIFD.ImageDescription] = description.encode("utf-8")
-            if title:
-                exif_dict["0th"][piexif.ImageIFD.DocumentName] = title.encode("utf-8")
-            exif_bytes = piexif.dump(exif_dict)
+            tags = {piexif.ImageIFD.Artist: author, piexif.ImageIFD.Copyright: copyright_str,
+                    piexif.ImageIFD.ImageDescription: description, piexif.ImageIFD.DocumentName: title}
+            tags = {k: v for k, v in tags.items() if v}
+            with open(src, "rb") as f:
+                if im.format == "TIFF" and f.read(4) in (b"II*\0", b"MM\0*"):
+                    f.seek(0)
+                    data = _exif_with_tags(f.read(), tags).removeprefix(b"Exif\0\0")
+                    with open(out, "wb") as dst:
+                        dst.write(data)
+                    return out, ext, {"width": im.width, "height": im.height, "mode": im.mode}
+            exif_bytes = _exif_with_tags(im.info.get("exif", b""), tags)
             if ext in ("jpg", "jpeg"):
                 _write_jpeg_exif(src, out, exif_bytes)
             elif ext == "webp":
                 piexif.insert(exif_bytes, os.fspath(src), out)
             else:
-                im.save(out, format="TIFF", exif=exif_bytes)
+                # Pillow writes str tags as ASCII with "?" for the rest, so pass UTF-8 bytes
+                exif = Image.Exif()
+                exif.load(exif_bytes)
+                # Some TIFF text tags (e.g. PageName) are absent from the EXIF table.
+                if im.format == "TIFF":
+                    for tag, value in im.tag_v2.items():
+                        if isinstance(value, str) and tag not in exif:
+                            exif[tag] = value
+                for tag, value in list(exif.items()):
+                    if isinstance(value, str):
+                        exif[tag] = value.encode("latin-1")
+                im.save(out, format="TIFF", exif=exif)
             return out, ext, {"width": im.width, "height": im.height, "mode": im.mode}
 
     if ext == "png":
@@ -216,7 +327,8 @@ def _write_metadata(src, out_dir, s):
             tags = {"Title": title, "Author": author, "Copyright": copyright_str, "Description": description}
             for key, value in (im.text | {k: v for k, v in tags.items() if v}).items():
                 pnginfo.add_text(key, value)
-            im.save(out, format="PNG", pnginfo=pnginfo)
+            kept = {k: im.info[k] for k in ("exif", "dpi") if k in im.info}  # Pillow does not carry these over
+            im.save(out, format="PNG", pnginfo=pnginfo, **kept)
             return out, "png", {"width": im.width, "height": im.height, "mode": im.mode}
 
     if ext in _AUDIO_EXTS:

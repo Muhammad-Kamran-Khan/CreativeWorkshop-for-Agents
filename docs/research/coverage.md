@@ -114,7 +114,6 @@ Integration order follows this table: projects that unlock the most everyday (P0
 - `image.analyze.font-identify` (P2): Identify the font (or closest open alternatives) used in an image of text. *Open models are research-grade and narrow; no maintained, permissive tool. Belongs to image.* by the placement rule.*
 - `image.generate.relight` (P2): Change the lighting of a subject or scene (direction, colour, mood). *IC-Light is a Gradio demo with an unstated weights licence and no activity since 2025-02; instruction editing with FLUX.2 klein ('relight from the left, warm sunset') is an untested stopgap.*
 - `vector.generate.pattern` (P2): Generate seamless SVG patterns and decorative shapes (geometric, low-poly, blobs) from a seed. *Only small or inactive libraries (GeoPattern 2021, Trianglify GPL and quiet); likely a native recipe or a small in-house block.*
-- `video.transform.reframe-smart` (P2): Reframe to a new aspect ratio while following the subject (faces, motion, saliency). *MediaPipe AutoFlip exists only as a Bazel-built example; no packaged, maintained tool. Interim: center crop via video.transform.reframe.*
 
 ## License watch-list (chosen projects)
 

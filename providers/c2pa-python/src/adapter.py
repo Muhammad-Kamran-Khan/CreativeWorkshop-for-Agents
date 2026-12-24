@@ -37,6 +37,18 @@ def _mime_for(path):
     return guessed or "application/octet-stream", ext or "bin"
 
 
+def _actual_ext(path):
+    with open(path, "rb") as f:
+        head = f.read(12)
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
 def _ephemeral_cert_and_key():
     now = datetime.datetime.now(datetime.timezone.utc)
     ca_key = ec.generate_private_key(ec.SECP256R1())
@@ -149,6 +161,9 @@ def invoke(params):
                                        "props": {"has_manifest": payload["has_manifest"]}}}}
 
     if cap == "media.provenance.sign@1":
+        actual = _actual_ext(src)
+        if actual and _MIME_MAP[actual] != mime:  # e.g. a JPEG saved as .png
+            mime, ext = _MIME_MAP[actual], actual
         cert_path = str(s.get("cert_path", "")).strip()
         key_path = str(s.get("key_path", "")).strip()
         if bool(cert_path) != bool(key_path):
@@ -171,7 +186,7 @@ def invoke(params):
         if act == "c2pa.created":
             actions = [created_action]
         elif act == "c2pa.opened":
-            actions = [{"action": "c2pa.opened"}]
+            actions = [{"action": "c2pa.opened", "parameters": {"ingredientIds": ["source"]}}]
         else:
             actions = [created_action, {"action": act}]
         manifest_def = {
@@ -194,6 +209,10 @@ def invoke(params):
         out = os.path.join(out_dir, f"signed.{ext}")
         with c2pa.Signer.from_info(signer_info) as signer:
             with c2pa.Builder(manifest_def) as builder:
+                if act == "c2pa.opened":  # must point at the file that was opened
+                    ingredient = {"relationship": "parentOf", "label": "source", "title": os.path.basename(src)}
+                    with open(src, "rb") as parent:
+                        builder.add_ingredient(ingredient, mime, parent)
                 with open(src, "rb") as src_stream, open(out, "wb+") as dst_stream:
                     builder.sign(signer, mime, src_stream, dst_stream)
         props = _png_props(out) if ext == "png" else {"bytes": os.path.getsize(out)}

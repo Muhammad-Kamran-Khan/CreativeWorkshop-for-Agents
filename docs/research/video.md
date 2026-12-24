@@ -30,7 +30,7 @@ FFmpeg is the anchor: it covers 35 of the 45 video utilities (timeline, transfor
 | `video.transform.scale` | P0 | FFmpeg | scale=w:h (-2 keeps aspect, flags=lanczos) |
 | `video.transform.rotate` | P0 | FFmpeg | transpose=1\|2, hflip, vflip, rotate=angle; or set display-matrix metadata without re-encoding |
 | `video.transform.reframe` | P0 | FFmpeg | scale+crop expressions, or scale+pad (letterbox), or split+gblur+overlay for blurred fill |
-| `video.transform.reframe-smart` | P2 | **gap** | - |
+| `video.transform.reframe-smart` | P2 | OpenCV YuNet + FFmpeg | recipe: track faces, then crop to follow them ([ADR 0003](../adr/0003-a-crop-that-follows-faces.md)) |
 
 ### encode
 
@@ -150,7 +150,6 @@ FFmpeg is the anchor: it covers 35 of the 45 video utilities (timeline, transfor
 
 ## Gaps
 
-- `video.transform.reframe-smart`: Subject-following reframe to a new aspect ratio. MediaPipe AutoFlip exists only as a Bazel-built example; no packaged, maintained tool. Interim: center crop via video.transform.reframe.
 - `video.effects.blur-faces`: Detect and blur faces. deface (MIT) works but has had no pushes since 2024-10. Could be built as a recipe: a face detector from the image domain plus FFmpeg gblur/overlay per region.
 - `video.segment.remove-background`: Video matting without a green screen. RobustVideoMatting is GPL-3.0 and inactive since 2024; SAM 2 needs prompts. Interim recipe: per-frame image background removal plus video.frames.assemble (flicker risk).
 

@@ -4,9 +4,23 @@ import os
 import sys
 
 import imagehash
-from PIL import Image
+from PIL import Image, ImageOps
 
 PROVIDER = "imagehash"
+
+
+def _to_8bit(image):
+    """Scale 16-bit grays to 8-bit; Pillow's own convert() clips them to white."""
+    if not image.mode.startswith("I;16"):
+        return image
+    samples = image.convert("I")
+    transparent = samples.info.pop("transparency", None)
+    image = samples.point(lambda value: (value + 128) / 257).convert("L")
+    if transparent is not None:
+        alpha = [255] * 65536
+        alpha[transparent] = 0
+        image.putalpha(samples.point(alpha, "L"))
+    return image
 
 
 def perceptual_hash(inp, s, out_dir):
@@ -15,6 +29,11 @@ def perceptual_hash(inp, s, out_dir):
         raise ValueError("hash_size must be 4, 8, 16 or 32 for wavelet hashing")
     with Image.open(inp) as im:
         im.load()
+        im = _to_8bit(ImageOps.exif_transpose(im))      # hash a photo the way viewers show it
+        if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+            # hashing drops alpha, so flatten onto grey to keep black and white artwork visible
+            rgba = im.convert("RGBA")
+            im = Image.alpha_composite(Image.new("RGBA", rgba.size, (128, 128, 128, 255)), rgba)
         data = {
             "hash_size": size,
             "phash": str(imagehash.phash(im, hash_size=size)),

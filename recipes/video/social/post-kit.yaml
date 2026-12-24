@@ -1,5 +1,5 @@
 recipe: video.social.post-kit
-version: 1.0.0
+version: 1.1.0
 summary: "One clip in, everything you need to post out: a captioned vertical reel, a captioned square cut, captions, a cover and a platform check."
 inputs: { clip: Video }
 outputs:
@@ -14,11 +14,12 @@ steps:
   words:    { use: audio.transcribe.subtitles, in: $voice }
   captions: { use: video.subtitle.convert,    in: $words, with: { format: srt } }
 
-  tall:     { use: video.transform.reframe,   in: $inputs.clip, with: { aspect: "9:16", mode: blur, width: 1080 } }
+  faces:    { use: video.analyze.track-faces, in: $inputs.clip }
+  tall:     { use: video.transform.reframe,   in: { video: $inputs.clip, faces: $faces }, with: { aspect: "9:16", mode: follow, width: 1080 } }
   tall-mix: { use: video.audio.replace,       in: { video: $tall, audio: $loud } }
   reel:     { use: video.subtitle.burn-in,    in: { video: $tall-mix, subtitle: $words }, with: { style: highlight, font_size: 0, words: 4, margin: 22 } }
 
-  wide:     { use: video.transform.reframe,   in: $inputs.clip, with: { aspect: "1:1", mode: blur, width: 1080 } }
+  wide:     { use: video.transform.reframe,   in: { video: $inputs.clip, faces: $faces }, with: { aspect: "1:1", mode: follow, width: 1080 } }
   wide-mix: { use: video.audio.replace,       in: { video: $wide, audio: $loud } }
   square:   { use: video.subtitle.burn-in,    in: { video: $wide-mix, subtitle: $words }, with: { style: highlight, font_size: 0, words: 4, margin: 6 } }
 

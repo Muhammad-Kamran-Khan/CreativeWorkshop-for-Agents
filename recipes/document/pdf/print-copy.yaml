@@ -1,0 +1,8 @@
+recipe: document.pdf.print-copy
+version: 1.0.0
+summary: Turn a filled PDF into a numbered print copy by baking visible form values and annotations into the pages.
+input: Document
+output: Document
+steps:
+  - document.pdf.flatten
+  - document.pdf.page-numbers: { format: "Page %p of %P", position: bc }

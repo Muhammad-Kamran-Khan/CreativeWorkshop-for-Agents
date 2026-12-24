@@ -18,7 +18,7 @@ PROVIDER = "coloraide"
 # ---------------------------------------------------------------- helpers
 
 def _read_json(path):
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         return json.load(f)
 
 
@@ -125,7 +125,7 @@ def convert_values(params):
         "input": text,
         "space": s["space"],
         "values": values,
-        "css": target.to_string(),
+        "css": target.to_string(fit=s["mapping"]),
         "hex": _hex(rgb),
         "rgb": rgb,
         "in_srgb_gamut": source.in_gamut("srgb"),

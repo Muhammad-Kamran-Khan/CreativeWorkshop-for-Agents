@@ -11,19 +11,27 @@ PROVIDER = "python-barcode"
 
 
 def generate_barcode(inp, s, out_dir):
-    with open(inp, encoding="utf-8") as f:
+    with open(inp, encoding="utf-8-sig") as f:
         lines = f.read().strip().splitlines()
     code_text = lines[0].strip() if lines else ""
     if not code_text:
         raise ValueError("barcode text input is empty")
     symbology = str(s.get("symbology", "code128")).lower()
     cls = barcode.get_barcode_class(symbology)
-    instance = cls(code_text, writer=SVGWriter())
+    # Code 39 has no mandatory check character, and scanners read one as part of the data
+    extra = {"add_checksum": False} if symbology == "code39" else {}
+    instance = cls(code_text, writer=SVGWriter(), **extra)
     opts = {
         "write_text": bool(s.get("write_text", True)),
         "foreground": str(s.get("foreground", "#000000")),
         "background": str(s.get("background", "#ffffff")),
     }
+    if symbology in ("ean13", "ean8", "upca") and len(code_text) > instance.digits:
+        # the library drops the check digit and anything after it, then computes its own
+        expected = instance.get_fullcode()
+        if code_text != expected:
+            raise ValueError(f"{code_text!r} is not a valid {symbology} code: expected {expected!r}. "
+                             f"Pass {instance.digits} digits, or {instance.digits + 1} with the right check digit")
     base = os.path.join(out_dir, "barcode")
     out = instance.save(base, options=opts)
     return {"vector": {"path": out, "format": "svg",

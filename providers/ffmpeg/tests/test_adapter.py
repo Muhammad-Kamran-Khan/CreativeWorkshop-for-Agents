@@ -2,7 +2,10 @@
 
     .cw/envs/ffmpeg/bin/python -I providers/ffmpeg/tests/test_adapter.py
 """
+import array
+import cmath
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -10,11 +13,69 @@ import sys
 import tempfile
 import unittest
 import wave
+import zipfile
 
 import imageio_ffmpeg
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
+import camera  # noqa: E402
+
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def face(path, start=0.0, end=4.0, size=60):
+    """A face whose middle is at path(t), seen eight times a second."""
+    times = [start + n / 8 for n in range(int((end - start) * 8) + 1)]
+    return [(t, path(t) - size / 2, path(t) + size / 2) for t in times]
+
+
+class CameraTests(unittest.TestCase):
+    """The picture is 1000 wide and the crop 300, so its left edge runs from 0 to 700."""
+
+    def plan(self, faces, shots=((0, 4),)):
+        return camera.plan(faces, list(shots), 1000, 300)
+
+    def at(self, path, t):
+        return next(a + (b - a) * (t - t0) / (t1 - t0) for (t0, a), (t1, b) in zip(path, path[1:]) if t0 <= t <= t1)
+
+    def test_a_person_who_sits_still_gets_a_still_camera(self):
+        path, = self.plan([face(lambda t: 500 + 8 * (-1) ** int(t * 8))])
+        self.assertEqual(len(path), 2)
+        self.assertEqual(path[0][1], path[1][1])
+        self.assertAlmostEqual(path[0][1], 350, delta=10)
+
+    def test_a_walker_stays_in_frame_and_the_camera_never_jerks(self):
+        path, = self.plan([face(lambda t: 200 + 150 * t)])
+        for n in range(1, 40):
+            left = self.at(path, n / 10)
+            self.assertTrue(left <= 200 + 15 * n - 30 and left + 300 >= 200 + 15 * n + 30, n / 10)
+            self.assertLess(abs(left - self.at(path, n / 10 - 0.1)), 25)
+
+    def test_the_camera_never_leaves_the_picture(self):
+        path, = self.plan([face(lambda t: 20 + 240 * t)])
+        self.assertTrue(all(0 <= x <= 700 for _, x in path))
+
+    def test_it_cuts_when_the_video_cuts(self):
+        first, second = self.plan([face(lambda t: 200, 0, 1.9), face(lambda t: 800, 2, 4)], [(0, 2), (2, 4)])
+        self.assertAlmostEqual(first[-1][1], 50, delta=1)
+        self.assertAlmostEqual(second[0][1], 650, delta=1)
+
+    def test_a_cut_that_changes_nothing_does_not_nudge_the_framing(self):
+        first, second = self.plan([face(lambda t: 500 if t < 2 else 510)], [(0, 2), (2, 4)])
+        self.assertEqual(first[-1][1], second[0][1])
+
+    def test_people_who_fit_share_the_frame(self):
+        path, = self.plan([face(lambda t: 420), face(lambda t: 580)])
+        self.assertAlmostEqual(path[0][1], 350, delta=1)
+
+    def test_people_who_do_not_fit_or_nobody_shows_the_whole_picture(self):
+        self.assertEqual(self.plan([face(lambda t: 100), face(lambda t: 900)]), [None])
+        self.assertEqual(self.plan([]), [None])
+
+    def test_someone_small_in_the_background_is_ignored(self):
+        path, = self.plan([face(lambda t: 300), face(lambda t: 900, size=20)])
+        self.assertAlmostEqual(path[0][1], 150, delta=1)
 
 
 class FFmpegAdapterTests(unittest.TestCase):
@@ -71,8 +132,21 @@ class FFmpegAdapterTests(unittest.TestCase):
     def test_describe_reports_bindings(self):
         res = self.call({"method": "describe"})[0]["result"]
         self.assertEqual(res["provider"], "ffmpeg")
-        self.assertEqual(len(res["bindings"]), 60)
+        self.assertEqual(len(res["bindings"]), 63)
         self.assertIn("video.analyze.detect-scenes@1", res["bindings"])
+
+    def test_frames_in_different_formats_all_reach_the_video(self):
+        archive = os.path.join(self.tmp, "mixed.zip")
+        with zipfile.ZipFile(archive, "w") as zf:
+            for n, (color, ext) in enumerate((("black", "png"), ("white", "jpg"), ("black", "jpeg"), ("white", "png")), 1):
+                frame = os.path.join(self.tmp, f"mixed-{n}.{ext}")
+                subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", f"color={color}:s=64x64", "-frames:v", "1",
+                                frame], check=True, capture_output=True)
+                zf.write(frame, f"{n}.{ext}")
+        video = self.invoke("video.frames.assemble@1", "frames", archive, {"fps": 4})["result"]["outputs"]["video"]
+        pixels = subprocess.run([FFMPEG, "-v", "error", "-i", video["path"], "-f", "rawvideo", "-pix_fmt", "gray", "-"],
+                                check=True, capture_output=True).stdout
+        self.assertEqual([pixels[at] > 128 for at in range(0, len(pixels), 64 * 64)], [False, True, False, True])
 
     def test_scene_cuts_stay_relative_to_first_frame_across_resolution_changes(self):
         clip = os.path.join(self.tmp, "changing resolution.mp4")
@@ -121,6 +195,14 @@ class FFmpegAdapterTests(unittest.TestCase):
         muted = self.invoke("video.audio.mute@1", "video", self.video)
         self.assertFalse(muted["result"]["outputs"]["video"]["props"]["has_audio"])
 
+    def test_lut_path_with_apostrophe(self):
+        lut = os.path.join(self.tmp, "Sam's look, v2.cube")
+        with open(lut, "w", encoding="utf-8") as f:
+            f.write("LUT_3D_SIZE 2\n" + "".join(f"{r} {g} {b}\n" for b in (0, 1) for g in (0, 1) for r in (0, 1)))
+        for intensity in (1.0, 0.5):
+            res = self.invoke("video.color.apply-lut@1", "video", self.video, {"lut_path": lut, "intensity": intensity})
+            self.assertIn("result", res)
+
     def test_video_reframe_and_trim_and_rotate(self):
         reframed = self.invoke("video.transform.reframe@1", "video", self.video,
                                {"aspect": "9:16", "mode": "blur", "width": 180})
@@ -157,6 +239,59 @@ class FFmpegAdapterTests(unittest.TestCase):
                                           "-pix_fmt", "gray", "-"])
         self.assertEqual(len(pixels), 160 * 120 * 30)
 
+    def test_a_mono_clip_does_not_turn_the_others_mono(self):
+        def sound(name, source, rate):
+            path = os.path.join(self.tmp, name)
+            subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", f"aevalsrc={source}:s={rate}:d=1", path],
+                           check=True, capture_output=True)
+            return path
+
+        def clip(name, audio):
+            path = os.path.join(self.tmp, name)
+            subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", "color=s=160x120:r=15:d=1", "-i", audio, "-c:v", "libx264",
+                            "-pix_fmt", "yuv420p", "-c:a", "aac", path], check=True, capture_output=True)
+            return path
+
+        voice = sound("voice.wav", "0.2*sin(2*PI*300*t)", 22050)
+        music = sound("music.wav", "0.2*sin(2*PI*300*t)|0.2*sin(2*PI*15000*t)", 48000)
+        for cap, first, key, second in (
+                ("audio.mix.tracks@1", voice, "extra_audio", music),
+                ("audio.edit.concat@1", voice, "extra_audio", music),
+                ("video.timeline.concat@1", clip("voice.mp4", voice), "extra_videos", clip("music.mp4", music))):
+            for more in ({}, {"crossfade": 0.2}) if cap == "audio.edit.concat@1" else ({},):
+                res = self.run_with(cap, {cap.split(".")[0]: first}, {key: second, **more})
+                out = next(iter(res["result"]["outputs"].values()))["path"]
+                facts = subprocess.run([FFMPEG, "-i", out], capture_output=True, text=True).stderr
+                self.assertRegex(facts, r"48000 Hz, stereo")
+                right = subprocess.check_output([FFMPEG, "-v", "error", "-sseof", "-0.5", "-i", out, "-af",
+                                                 "pan=mono|c0=c1,highpass=f=12000:p=2", "-f", "u8", "-"])
+                self.assertGreater(max(right) - min(right), 20, cap)  # its bright right channel is still there
+
+    def test_mix_and_join_preserve_the_surround_layout_and_rear_channel(self):
+        voice = os.path.join(self.tmp, "speech.wav")
+        subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", "sine=r=22050:d=0.4", voice],
+                       check=True, capture_output=True)
+        for layout, count in (("quad", 4), ("3.0", 3), ("5.1(side)", 6)):
+            music = os.path.join(self.tmp, "surround.wav")
+            source = "|".join(["0"] * (count - 1) + ["0.4*sin(2*PI*1100*t)"])
+            subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", f"aevalsrc={source}:s=48000:d=1:c={layout}", music],
+                           check=True, capture_output=True)
+            for cap in ("audio.edit.concat@1", "audio.mix.tracks@1"):
+                with self.subTest(layout=layout, cap=cap):
+                    res = self.run_with(cap, {"audio": voice}, {"extra_audio": music})
+                    out = res["result"]["outputs"]["audio"]["path"]
+                    facts = subprocess.run([FFMPEG, "-i", out], capture_output=True, text=True).stderr
+                    self.assertIn(f"48000 Hz, {layout},", facts)
+                    rear = subprocess.check_output([FFMPEG, "-v", "error", "-sseof", "-0.3", "-i", out,
+                                                    "-af", f"pan=mono|c0=c{count-1}", "-f", "u8", "-"])
+                    self.assertGreater(max(rear) - min(rear), 30)
+
+    def test_split_low_rate_audio_to_ogg(self):
+        speech = os.path.join(self.tmp, "speech.wav")
+        subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", "sine=r=22050:d=2", speech], check=True, capture_output=True)
+        res = self.invoke("audio.edit.split@1", "audio", speech, {"format": "ogg"})
+        self.assertGreaterEqual(res["result"]["outputs"]["archive"]["props"]["count"], 2)
+
     def test_concat_preserves_sound_after_a_silent_clip(self):
         muted = self.invoke("video.audio.mute@1", "video", self.video)["result"]["outputs"]["video"]["path"]
         res = self.invoke("video.timeline.concat@1", "video", muted, {"extra_videos": self.video})
@@ -165,6 +300,49 @@ class FFmpegAdapterTests(unittest.TestCase):
                                            "-ar", "8000", "-ac", "1", "-"])
         self.assertEqual(max(samples[:8000]), 128)
         self.assertGreater(max(samples[20000:]), 130)
+
+    def test_stack_ends_with_the_picture_when_sound_is_longer_or_shorter(self):
+        short = os.path.join(self.tmp, "stack-short.mp4")
+        subprocess.run([
+            FFMPEG, "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=15:duration=1",
+            "-c:v", "libx264", short,
+        ], check=True, capture_output=True)
+        for seconds, layout in ((2, "horizontal"), (0.5, "vertical")):
+            with self.subTest(seconds=seconds, layout=layout):
+                primary = os.path.join(self.tmp, f"stack-primary-{seconds}.mp4")
+                subprocess.run([
+                    FFMPEG, "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=15:duration=2",
+                    "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=16000:duration={seconds}",
+                    "-c:v", "libx264", "-c:a", "aac", primary,
+                ], check=True, capture_output=True)
+                res = self.invoke("video.composite.stack@1", "video", primary,
+                                  {"second_video": short, "layout": layout})
+                video = res["result"]["outputs"]["video"]["path"]
+                frames = subprocess.check_output([FFMPEG, "-v", "error", "-i", video, "-an",
+                                                  "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+                self.assertEqual(len(frames), 15 * 2 * 160 * 120)
+                samples = subprocess.check_output([FFMPEG, "-v", "error", "-i", video, "-vn",
+                                                   "-ar", "8000", "-ac", "1", "-f", "u8", "-"])
+                self.assertAlmostEqual(len(samples) / 8000, 1, delta=0.08)
+                self.assertGreater(max(samples[:2000]), 135)
+                if seconds < 1:
+                    self.assertLessEqual(max(samples[6000:]), 129)
+
+    def test_stack_keeps_only_the_primary_clips_audio_tracks(self):
+        dual = os.path.join(self.tmp, "stack-dual.mp4")
+        silent = os.path.join(self.tmp, "stack-silent.mp4")
+        subprocess.run([FFMPEG, "-i", self.video, "-map", "0:v", "-map", "0:a", "-map", "0:a", "-c", "copy", dual],
+                       check=True, capture_output=True)
+        subprocess.run([FFMPEG, "-i", self.video, "-an", "-c", "copy", "-t", "1", silent],
+                       check=True, capture_output=True)
+        result = self.invoke("video.composite.stack@1", "video", dual, {"second_video": silent})
+        video = result["result"]["outputs"]["video"]["path"]
+        for track in ("0:a:0", "0:a:1"):
+            samples = subprocess.check_output([FFMPEG, "-v", "error", "-i", video, "-map", track,
+                                               "-ar", "8000", "-ac", "1", "-f", "u8", "-"])
+            self.assertAlmostEqual(len(samples) / 8000, 1, delta=0.08)
+        result = self.invoke("video.composite.stack@1", "video", silent, {"second_video": dual})
+        self.assertFalse(result["result"]["outputs"]["video"]["props"]["has_audio"])
 
     def test_crossfade_cannot_exceed_a_clip(self):
         bad = self.invoke("audio.edit.concat@1", "audio", self.audio, {"crossfade": 3})
@@ -193,6 +371,144 @@ class FFmpegAdapterTests(unittest.TestCase):
         self.assertIn("error", bad)
         self.assertIn("crossfade", bad["error"]["message"])
 
+    def color_clip(self, name, color, seconds=2, size="160x120", rate=15, tone=None, tone_seconds=None):
+        path = os.path.join(self.tmp, 'crossfade-' + name)
+        if os.path.isfile(path):
+            return path
+        sound = ["-f", "lavfi", "-i", f"sine=frequency={tone}:sample_rate=16000:duration={tone_seconds or seconds}",
+                 "-c:a", "aac"] if tone else []
+        subprocess.run([FFMPEG, "-v", "error", "-y",
+                        "-f", "lavfi", "-i", f"color={color}:size={size}:rate={rate}:duration={seconds}",
+                        *sound, "-c:v", "libx264", "-pix_fmt", "yuv420p", path], check=True, capture_output=True)
+        return path
+
+    def join(self, first, *others, **settings):
+        res = self.invoke("video.transition.crossfade@1", "video", first,
+                          {"extra_videos": ",".join(others), **settings})
+        self.assertNotIn("error", res)
+        return res["result"]["outputs"]["video"]
+
+    def pixels(self, path, seconds, *points):
+        """The colours at some points of a 160x120 frame."""
+        frame = subprocess.check_output([FFMPEG, "-v", "error", "-ss", str(seconds), "-i", path, "-frames:v", "1",
+                                         "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        return [tuple(frame[(y * 160 + x) * 3:][:3]) for x, y in points]
+
+    def transition_pixel(self, path, seconds, x=80, y=60):
+        return self.pixels(path, seconds, (x, y))[0]
+
+    def loudness(self, path, start, end):
+        samples = subprocess.check_output([FFMPEG, "-v", "error", "-i", path, "-vn", "-f", "u8",
+                                           "-ar", "8000", "-ac", "1", "-"])
+        return max(abs(n - 128) for n in samples[int(start * 8000):int(end * 8000)])
+
+    def assertColor(self, pixel, wanted):
+        for got, want in zip(pixel, wanted):
+            self.assertAlmostEqual(got, want, delta=30, msg=f"{pixel} is not {wanted}")
+
+    def test_video_crossfade_rejects_an_audio_only_clip(self):
+        res = self.invoke("video.transition.crossfade@1", "video", self.video,
+                          {"extra_videos": self.audio, "duration": 0.5})
+        self.assertIn("clip 2", res["error"]["message"])
+        self.assertIn("video", res["error"]["data"]["fix"])
+
+    def test_video_crossfade_keeps_the_rear_channel_after_a_silent_clip(self):
+        silent = self.color_clip("silent.mp4", "red")
+        quad = os.path.join(self.tmp, "crossfade-quad.mkv")
+        subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", "color=blue:s=160x120:r=15:d=2",
+                        "-f", "lavfi", "-i", "aevalsrc=0|0|0|0.4*sin(2*PI*900*t):s=44100:d=2:c=quad",
+                        "-c:v", "libx264", "-c:a", "flac", quad], check=True, capture_output=True)
+        path = self.join(silent, quad)["path"]
+        facts = subprocess.run([FFMPEG, "-i", path], capture_output=True, text=True).stderr
+        self.assertIn("44100 Hz, quad,", facts)
+        rear = subprocess.check_output([FFMPEG, "-v", "error", "-sseof", "-0.3", "-i", path,
+                                        "-af", "pan=mono|c0=c3", "-f", "u8", "-"])
+        self.assertGreater(max(rear) - min(rear), 30)
+
+    def test_video_crossfade_blends_the_overlap(self):
+        red, blue = self.color_clip("red.mp4", "red"), self.color_clip("blue.mp4", "blue")
+        video = self.join(red, blue, duration=1)
+        self.assertAlmostEqual(video["props"]["duration"], 3, delta=0.05)
+        self.assertFalse(video["props"]["has_audio"])
+        self.assertColor(self.transition_pixel(video["path"], 0.8), (255, 0, 0))
+        self.assertColor(self.transition_pixel(video["path"], 1.5), (128, 0, 128))
+        self.assertColor(self.transition_pixel(video["path"], 2.2), (0, 0, 255))
+
+    def test_video_crossfade_joins_every_clip_in_order(self):
+        clips = [self.color_clip(f"{c}.mp4", c) for c in ("red", "lime", "blue")]
+        video = self.join(*clips, duration=0.4)     # 6 whole frames
+        self.assertAlmostEqual(video["props"]["duration"], 5.2, delta=0.05)
+        for seconds, color in ((1, (255, 0, 0)), (2.5, (0, 255, 0)), (4, (0, 0, 255))):
+            self.assertColor(self.transition_pixel(video["path"], seconds), color)
+
+    def test_video_crossfade_stays_smooth_after_a_mostly_still_recording(self):
+        clips = [os.path.join(self.tmp, name) for name in ("screen.mp4", "moving.mp4")]
+        kept = ["-vf", "select='lt(n,30)+not(mod(n,20))'", "-fps_mode", "vfr"]      # 60 fps with most frames unwritten
+        for clip, look in zip(clips, (kept, [])):
+            subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=160x120:rate=60:duration=2",
+                            *look, "-pix_fmt", "yuv420p", clip], check=True, capture_output=True)
+        path = self.join(*clips, duration=0.5)["path"]
+        about = subprocess.run([FFMPEG, "-i", path], capture_output=True, text=True).stderr
+        self.assertRegex(about, r"\b60 fps")
+
+    def test_video_crossfade_transitions_move_the_way_they_say(self):
+        red, blue = self.color_clip("red.mp4", "red"), self.color_clip("blue.mp4", "blue")
+        left, right, top, bottom = (10, 60), (150, 60), (80, 10), (80, 110)
+        for transition, new, old in (("wipe-left", right, left), ("wipe-right", left, right),
+                                     ("wipe-up", bottom, top), ("wipe-down", top, bottom),
+                                     ("slide-left", right, left), ("slide-right", left, right),
+                                     ("slide-up", bottom, top), ("slide-down", top, bottom)):
+            with self.subTest(transition=transition):
+                path = self.join(red, blue, transition=transition)["path"]
+                arrived, leaving = self.pixels(path, 1.5, new, old)
+                self.assertColor(arrived, (0, 0, 255))
+                self.assertColor(leaving, (255, 0, 0))
+
+    def test_video_crossfade_through_a_colour(self):
+        red, blue = self.color_clip("red.mp4", "red"), self.color_clip("blue.mp4", "blue")
+        for transition, color in (("fade-through-black", (0, 0, 0)), ("fade-through-white", (255, 255, 255))):
+            with self.subTest(transition=transition):
+                self.assertColor(self.transition_pixel(self.join(red, blue, transition=transition)["path"], 1.2), color)
+
+    def test_video_crossfade_dissolves_pixel_by_pixel(self):
+        red, blue = self.color_clip("red.mp4", "red"), self.color_clip("blue.mp4", "blue")
+        path = self.join(red, blue, transition="dissolve")["path"]
+        frame = subprocess.check_output([FFMPEG, "-v", "error", "-ss", "1.5", "-i", path, "-frames:v", "1",
+                                         "-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        self.assertGreater(max(frame) - min(frame), 30)
+
+    def test_video_crossfade_fits_clips_of_another_size_and_frame_rate(self):
+        red = self.color_clip("red.mp4", "red")
+        tall = self.color_clip("tall.mp4", "blue", size="90x160", rate=30)
+        video = self.join(red, tall)
+        self.assertEqual((video["props"]["width"], video["props"]["height"]), (160, 120))
+        self.assertAlmostEqual(video["props"]["duration"], 3, delta=0.05)
+        self.assertColor(self.transition_pixel(video["path"], 2.5), (0, 0, 255))
+        self.assertColor(self.transition_pixel(video["path"], 2.5, x=5), (0, 0, 0))
+
+    def test_video_crossfade_keeps_sound_with_its_own_clip(self):
+        silent = self.color_clip("red.mp4", "red")
+        loud = self.color_clip("loud.mp4", "blue", tone=440)
+        brief = self.color_clip("brief.mp4", "lime", tone=440, tone_seconds=0.5)
+        first = self.join(silent, loud)["path"]
+        self.assertLess(self.loudness(first, 0, 0.9), 3)
+        self.assertGreater(self.loudness(first, 2.1, 2.9), 8)
+        last = self.join(loud, silent)["path"]
+        self.assertGreater(self.loudness(last, 0.1, 0.9), 8)
+        self.assertLess(self.loudness(last, 2.1, 2.9), 3)
+        late = self.join(brief, loud)["path"]
+        self.assertLess(self.loudness(late, 0.7, 0.95), 3)
+        self.assertGreater(self.loudness(late, 2.1, 2.9), 8)
+
+    def test_video_crossfade_needs_clips_long_enough_to_overlap(self):
+        long, short = self.color_clip("red.mp4", "red"), self.color_clip("short.mp4", "blue", seconds=0.8)
+        for clips, duration in (((long, short), 1), ((short, long), 1), ((long, short, long), 0.5)):
+            with self.subTest(clips=clips):
+                res = self.invoke("video.transition.crossfade@1", "video", clips[0],
+                                  {"extra_videos": ",".join(clips[1:]), "duration": duration})
+                self.assertIn("too short", res["error"]["message"])
+                self.assertIn("duration", res["error"]["data"]["fix"])
+
     def test_titles_and_late_subtitle_cues_render_literal_text(self):
         blank = os.path.join(self.tmp, "black.mp4")
         subprocess.run([FFMPEG, "-f", "lavfi", "-i", "color=black:s=160x120:d=2", blank],
@@ -211,6 +527,42 @@ class FFmpegAdapterTests(unittest.TestCase):
                 pixels = subprocess.check_output([FFMPEG, "-v", "error", "-ss", "1.5", "-i", video,
                                                   "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-"])
                 self.assertGreater(max(pixels), 200)
+
+    def test_text_overlay_refuses_characters_the_font_lacks(self):
+        res = self.invoke("video.composite.text-overlay@1", "video", self.video, {"text": "Caf\u00e9\n\u00a35 \U000f0000"})
+        self.assertIn("cannot draw these characters: '\\U000f0000'", res["error"]["message"])
+        res = self.invoke("video.composite.text-overlay@1", "video", self.video, {"text": "Caf\u00e9\n\u00a35\u200d"})
+        self.assertIn("result", res)
+
+    def test_add_subtitle_track(self):
+        srt = os.path.join(self.tmp, "track.srt")
+        with open(srt, "w", encoding="utf-8") as f:
+            f.write("1\n00:00:00,000 --> 00:00:01,000\nHello\n")
+        for fmt, codec in (("mp4", "mov_text"), ("mkv", "subrip")):
+            with self.subTest(fmt=fmt):
+                res = self.run_with("video.subtitle.add-track@1", {"video": self.video, "subtitle": srt},
+                                    {"language": "eng", "format": fmt})
+                out = res["result"]["outputs"]["video"]["path"]
+                info = subprocess.run([FFMPEG, "-hide_banner", "-i", out], capture_output=True, text=True).stderr
+                self.assertRegex(info, rf"\(eng\).*Subtitle: {codec}")
+
+    def test_add_subtitle_track_preserves_mkv_subtitles_and_fonts(self):
+        source = os.path.join(self.tmp, "styled.mkv")
+        files = os.environ.get("CW_FILES_DIR") or os.path.join(sys.prefix, "files")
+        font = os.path.join(files, "Poppins-ExtraBold.ttf")
+        subprocess.run([FFMPEG, "-i", self.video, "-i", self.srt, "-map", "0", "-map", "1:s",
+                        "-c", "copy", "-c:s", "ass", "-metadata:s:s:0", "language=fra",
+                        "-attach", font, "-metadata:s:t:0", "mimetype=application/x-truetype-font", source],
+                       check=True, capture_output=True)
+
+        res = self.run_with("video.subtitle.add-track@1", {"video": source, "subtitle": self.srt},
+                            {"language": "eng", "format": "mkv"})
+        out = res["result"]["outputs"]["video"]["path"]
+        info = subprocess.run([FFMPEG, "-hide_banner", "-i", out], capture_output=True, text=True).stderr
+        self.assertRegex(info, r"\(eng\).*Subtitle: subrip")
+        self.assertRegex(info, r"\(fra\).*Subtitle: ass")
+        self.assertIn("Attachment: ttf", info)
+        self.assertIn("Poppins-ExtraBold.ttf", info)
 
     def run_with(self, cap, inputs, settings=None):
         return self.call({"method": "invoke", "params": {
@@ -246,6 +598,34 @@ class FFmpegAdapterTests(unittest.TestCase):
             f.write("WEBVTT\n")
         res = self.run_with("video.subtitle.burn-in@1", {"video": self.video, "subtitle": empty})
         self.assertAlmostEqual(res["result"]["outputs"]["video"]["props"]["duration"], 2, delta=0.1)
+
+    def test_following_needs_to_know_where_the_faces_are(self):
+        for given in ({}, {"faces": self.srt}):
+            error = self.run_with("video.transform.reframe@1", {"video": self.video, **given}, {"mode": "follow"})
+            self.assertEqual(error["error"]["data"]["code"], "video.no-faces-given")
+
+    def test_following_points_the_crop_at_the_face_shot_by_shot(self):
+        """Left, then right, then nobody: a white square stands in for the face."""
+        clip, faces = os.path.join(self.tmp, "cuts.mp4"), os.path.join(self.tmp, "faces.json")
+        shot = "color={}:s=320x180:r=10:d=1,drawbox=x={}:y=80:w=20:h=20:c=white:t=fill"
+        subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", shot.format("red", 40), "-f", "lavfi", "-i",
+                        shot.format("blue", 260), "-f", "lavfi", "-i", "color=green:s=320x180:r=10:d=1",
+                        "-filter_complex", "concat=n=3", "-pix_fmt", "yuv420p", clip], check=True, capture_output=True)
+        with open(faces, "w", encoding="utf-8") as f:
+            json.dump({"width": 320, "height": 180, "duration": 3.0, "faces": [
+                {"boxes": [[n / 10, 40 / 320, 80 / 180, 20 / 320, 20 / 180] for n in range(10)]},
+                {"boxes": [[1 + n / 10, 260 / 320, 80 / 180, 20 / 320, 20 / 180] for n in range(10)]}]}, f)
+        out = self.run_with("video.transform.reframe@1", {"video": clip, "faces": faces},
+                            {"mode": "follow", "width": 180})["result"]["outputs"]["video"]["path"]
+        raw = subprocess.run([FFMPEG, "-i", out, "-f", "rawvideo", "-pix_fmt", "gray", "-"], check=True,
+                             capture_output=True).stdout
+        frame = 180 * 320
+        self.assertEqual(len(raw), 30 * frame)
+        for n in list(range(20)):                                             # every frame, cuts included
+            row = raw[n * frame + 160 * 180:n * frame + 161 * 180]
+            lit = [x for x, v in enumerate(row) if v > 200]
+            self.assertAlmostEqual((lit[0] + lit[-1]) / 2, 89, delta=4, msg=f"frame {n}")
+        self.assertLess(max(raw[25 * frame:26 * frame]), 200)                 # nobody there: whole picture
 
     def test_a_silent_clip_gets_a_useful_answer(self):
         silent = os.path.join(self.tmp, "silent.mp4")
@@ -308,9 +688,74 @@ class FFmpegAdapterTests(unittest.TestCase):
         self.assertIn("yuv420p", facts)
         self.assertNotIn("arib-std-b67", facts)
 
+    def make(self, name, source, *options):
+        path = os.path.join(self.tmp, name)
+        subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i", source, *options, path], check=True, capture_output=True)
+        return path
+
+    def pixel(self, path, x, y, decoder=()):
+        """One (r, g, b, a) pixel of the first frame."""
+        return tuple(subprocess.check_output([FFMPEG, "-v", "error", *decoder, "-i", path, "-vf",
+                                              f"format=rgba,crop=1:1:{x}:{y}", "-frames:v", "1", "-f", "rawvideo", "-"]))
+
+    def assertColour(self, pixel, expected):
+        self.assertTrue(all(abs(a - b) <= 12 for a, b in zip(pixel, expected)), f"{pixel} is not {expected}")
+
+    def test_hdr_clips_keep_their_colours_in_stills_and_beside_other_clips(self):
+        hdr = self.make("hdr-red.mp4", "color=0xD07D4D:s=160x120:r=15:d=1,setparams=color_primaries=bt2020:"
+                        "color_trc=arib-std-b67:colorspace=bt2020nc", "-c:v", "libx264", "-pix_fmt", "yuv420p10le")
+        plain = self.make("plain.mp4", "color=black:s=160x120:r=15:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p")
+
+        def output(cap, inp, settings=None):
+            return next(iter(self.run_with(cap, {"video": inp}, settings)["result"]["outputs"].values()))["path"]
+
+        want = self.pixel(output("video.transform.reframe@1", hdr), 80, 60)
+        self.assertGreater(abs(want[1] - self.pixel(hdr, 80, 60)[1]), 40)  # the raw picture is visibly washed out
+        for settings in ({"time": 0}, {"time": -1}):
+            self.assertColour(self.pixel(output("video.frames.thumbnail@1", hdr, settings), 80, 60), want)
+        for fmt in ("gif", "apng"):
+            self.assertColour(self.pixel(output("video.format.to-animation@1", hdr, {"format": fmt}), 80, 60), want)
+        self.assertColour(self.pixel(output("video.frames.contact-sheet@1", hdr), 80, 60), want)
+        with zipfile.ZipFile(output("video.frames.extract@1", hdr)) as archive:
+            frame = archive.extract("frame_0001.png", tempfile.mkdtemp(dir=self.tmp))
+        self.assertColour(self.pixel(frame, 80, 60), want)
+        self.assertColour(self.pixel(output("video.timeline.concat@1", hdr, {"extra_videos": plain}), 80, 60), want)
+        self.assertColour(self.pixel(output("video.composite.stack@1", plain, {"second_video": hdr}), 240, 60), want)
+        overlaid = output("video.composite.overlay@1", plain, {"overlay_path": hdr, "position": "center"})
+        self.assertColour(self.pixel(overlaid, 80, 60), want)
+        under = output("video.composite.overlay@1", hdr, {"overlay_path": plain, "position": "center"})
+        self.assertColour(self.pixel(under, 10, 10), want)
+
+    def test_transparent_webm_stays_transparent(self):
+        plain = self.make("blue.mp4", "color=blue:s=160x120:r=15:d=1", "-c:v", "libx264", "-pix_fmt", "yuv420p")
+        for codec in ("libvpx", "libvpx-vp9"):
+            sticker = self.make(f"{codec}.webm", "color=red@0:s=80x80:r=15:d=1,format=rgba,"
+                                "drawbox=20:20:40:40:lime@1:fill:replace=1", "-c:v", codec, "-pix_fmt", "yuva420p",
+                                "-auto-alt-ref", "0")
+            res = self.run_with("video.composite.overlay@1", {"video": plain},
+                                {"overlay_path": sticker, "position": "center", "scale": 0.5})
+            video = res["result"]["outputs"]["video"]["path"]
+            self.assertColour(self.pixel(video, 44, 24), (0, 0, 255))
+            self.assertColour(self.pixel(video, 80, 60), (0, 255, 0))
+            for cap, settings, decoder in (("video.format.to-animation@1", {"width": 80}, ()),
+                                           ("video.frames.thumbnail@1", {}, ()),
+                                           ("video.format.convert@1", {"format": "webm"}, ("-c:v", "libvpx-vp9"))):
+                made = next(iter(self.run_with(cap, {"video": sticker}, settings)["result"]["outputs"].values()))["path"]
+                self.assertEqual([self.pixel(made, x, x, decoder)[3] for x in (4, 40)], [0, 255], (codec, cap))
+
+    def test_a_longer_overlay_does_not_stretch_the_video(self):
+        longer = self.make("longer.mp4", "testsrc2=s=160x120:r=15:d=5", "-c:v", "libx264", "-pix_fmt", "yuv420p")
+        res = self.run_with("video.composite.overlay@1", {"video": self.video}, {"overlay_path": longer})
+        self.assertAlmostEqual(res["result"]["outputs"]["video"]["props"]["duration"], 2, delta=0.1)
+
     def test_audio_analysis_and_processing(self):
         loud = self.invoke("audio.analyze.loudness@1", "audio", self.audio)
-        self.assertIn("integrated_lufs", loud["result"]["outputs"]["loudness"]["props"])
+        self.assertIsInstance(loud["result"]["outputs"]["loudness"]["props"]["integrated_lufs"], float)
+        quiet = os.path.join(self.tmp, "quiet.wav")
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "anullsrc", "-t", "1", quiet],
+                       check=True, capture_output=True)
+        quiet = self.invoke("audio.analyze.loudness@1", "audio", quiet)["result"]["outputs"]["loudness"]["props"]
+        self.assertIsNone(quiet["integrated_lufs"])
 
         sil = self.invoke("audio.analyze.silence@1", "audio", self.audio, {"threshold_db": -40, "min_duration": 0.25})
         with open(sil["result"]["outputs"]["silences"]["path"], encoding="utf-8") as f:
@@ -357,6 +802,214 @@ class FFmpegAdapterTests(unittest.TestCase):
             good = self.invoke(cap, port, path, {"start": 1, "end": 0})
             self.assertAlmostEqual(good["result"]["outputs"][port]["props"]["duration"], 1, delta=0.1)
 
+    def test_normalize_keeps_the_input_sample_rate(self):
+        res = self.invoke("audio.master.normalize@1", "audio", self.audio)
+        self.assertEqual(res["result"]["outputs"]["audio"]["props"]["sample_rate"], 16000)
+
+    def test_extra_clips_may_have_commas_in_their_names(self):
+        folder = os.path.join(self.tmp, "Rome, Italy")
+        os.mkdir(folder)
+        for capability, port, setting, source in (
+            ("video.timeline.concat@1", "video", "extra_videos", self.video),
+            ("video.transition.crossfade@1", "video", "extra_videos", self.video),
+            ("audio.edit.concat@1", "audio", "extra_audio", self.audio),
+            ("audio.mix.tracks@1", "audio", "extra_audio", self.audio),
+        ):
+            with self.subTest(capability=capability):
+                ext = os.path.splitext(source)[1]
+                clips = [shutil.copy(source, os.path.join(folder, name + ext)) for name in ("one", "two, three")]
+                self.assertIn("result", self.invoke(capability, port, source, {setting: ", ".join(clips)}))
+
+    def test_layered_audio_offset_delays_all_surround_channels(self):
+        bed = os.path.join(self.tmp, "surround-bed.wav")
+        layer = os.path.join(self.tmp, "surround-layer.wav")
+        for source, path in (
+            ("anullsrc=r=48000:cl=5.1:d=1.5", bed),
+            ("aevalsrc=0.25*sin(2*PI*440*t)|0|0.25*sin(2*PI*440*t)|0|0|0:s=48000:d=0.25:c=5.1", layer),
+        ):
+            subprocess.run([FFMPEG, "-f", "lavfi", "-i", source, "-c:a", "pcm_s16le", path],
+                           check=True, capture_output=True)
+        result = self.invoke("audio.mix.tracks@1", "audio", bed,
+                             {"extra_audio": layer, "offset_sec": 0.5, "mix_volume": 1})
+        out = result["result"]["outputs"]["audio"]["path"]
+        for channel in ("FL", "FC"):
+            with self.subTest(channel=channel):
+                samples = subprocess.check_output([
+                    FFMPEG, "-v", "error", "-i", out, "-af", f"pan=mono|c0={channel}",
+                    "-ar", "8000", "-f", "u8", "-",
+                ])
+                self.assertEqual(set(samples[:3900]), {128})
+                self.assertGreater(max(samples[4100:5900]), 150)
+
+    def sound(self, name, source, seconds, rate=16000):
+        path = os.path.join(self.tmp, name)
+        if not os.path.isfile(path):
+            subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", f"aevalsrc='{source}':s={rate}:d={seconds}",
+                            "-c:a", "pcm_s16le", path], check=True, capture_output=True)
+        return path
+
+    def duck(self, voice, music, **settings):
+        """A 300 Hz voice over 1000 Hz music, so each can be measured on its own in the mix."""
+        res = self.call({"method": "invoke", "params": {
+            "capability": "audio.mix.duck@1", "settings": settings, "output_dir": tempfile.mkdtemp(dir=self.tmp),
+            "inputs": {"audio": {"path": voice, "format": "wav"}, "music": {"path": music, "format": "wav"}}}})[0]
+        self.assertNotIn("error", res)
+        with wave.open(res["result"]["outputs"]["audio"]["path"]) as f:
+            samples = array.array("h", f.readframes(f.getnframes()))
+            return [samples[c::f.getnchannels()] for c in range(f.getnchannels())], f.getframerate()
+
+    def level(self, mix, frequency, start, end, channel=0):
+        """Decibels of one frequency between two times."""
+        samples, rate = mix[0][channel], mix[1]
+        part = samples[int(start * rate):int(end * rate)]
+        turn = 2j * math.pi * frequency / rate
+        found = abs(sum(v * cmath.exp(-turn * n) for n, v in enumerate(part))) * 2 / len(part) / 32768
+        return 20 * math.log10(max(found, 1e-6))
+
+    VOICE = "0.3*sin(2*PI*300*t)*between(t,1,2)"
+    MUSIC = "0.2*sin(2*PI*1000*t)"          # -14 dB
+
+    def test_duck_needs_sound_in_both_tracks(self):
+        silent = os.path.join(self.tmp, "duck-empty.wav")
+        with open(silent, "wb") as f:
+            f.write(b"")
+        for audio, music in ((silent, self.audio), (self.audio, silent)):
+            with self.subTest(audio=audio):
+                response = self.run_with("audio.mix.duck@1", {"audio": audio, "music": music})
+                self.assertIn("both tracks", response["error"]["message"])
+                self.assertIn("audio", response["error"]["data"]["fix"])
+
+    def test_duck_keeps_the_rear_music_channel_under_a_mono_voice(self):
+        voice = self.sound("duck-voice.wav", self.VOICE, 3)
+        quad = os.path.join(self.tmp, "duck-quad.wav")
+        subprocess.run([FFMPEG, "-y", "-f", "lavfi", "-i",
+                        "aevalsrc=0|0|0|0.2*sin(2*PI*1000*t):s=44100:d=4:c=quad", quad],
+                       check=True, capture_output=True)
+        mix = self.duck(voice, quad)
+        self.assertEqual(len(mix[0]), 4)
+        self.assertEqual(mix[1], 44100)
+        self.assertAlmostEqual(self.level(mix, 1000, 0.5, 0.9, 3), -14, delta=1)
+        self.assertAlmostEqual(self.level(mix, 1000, 1.3, 1.9, 3), -26, delta=1)
+        self.assertLess(self.level(mix, 1000, 0.5, 0.9, 0), -70)
+
+    def test_duck_lowers_the_music_by_the_asked_amount_only_under_the_voice(self):
+        voice, music = self.sound("duck-voice.wav", self.VOICE, 3), self.sound("duck-music.wav", self.MUSIC, 4)
+        for reduction in (6, 12, 24):
+            with self.subTest(reduction=reduction):
+                mix = self.duck(voice, music, reduction=reduction)
+                self.assertAlmostEqual(self.level(mix, 1000, 0.5, 0.9), -14, delta=0.5)
+                self.assertAlmostEqual(self.level(mix, 1000, 1.3, 1.9), -14 - reduction, delta=1)
+                self.assertAlmostEqual(self.level(mix, 1000, 3.2, 3.8), -14, delta=0.5)
+                self.assertAlmostEqual(self.level(mix, 300, 1.3, 1.9), -10.5, delta=0.5)
+
+    def test_duck_works_the_same_for_a_quiet_recording(self):
+        voice = self.sound("duck-quiet.wav", f"0.02*{self.VOICE}", 3)
+        mix = self.duck(voice, self.sound("duck-music.wav", self.MUSIC, 4))
+        self.assertAlmostEqual(self.level(mix, 1000, 1.3, 1.9), -26, delta=1)
+
+    def test_duck_ignores_background_noise_between_words(self):
+        voice = self.sound("duck-noisy.wav", f"{self.VOICE}+0.006*sin(2*PI*200*t)", 3)
+        mix = self.duck(voice, self.sound("duck-music.wav", self.MUSIC, 4))
+        self.assertAlmostEqual(self.level(mix, 1000, 0.5, 0.9), -14, delta=0.5)
+
+    def test_duck_leaves_the_music_alone_when_nobody_speaks(self):
+        mix = self.duck(self.sound("duck-silence.wav", "0", 3), self.sound("duck-music.wav", self.MUSIC, 4))
+        self.assertAlmostEqual(self.level(mix, 1000, 1.3, 1.9), -14, delta=0.5)
+
+    def test_duck_brings_the_music_back_at_the_asked_pace(self):
+        voice, music = self.sound("duck-voice.wav", self.VOICE, 3), self.sound("duck-long.wav", self.MUSIC, 6)
+        for seconds in (0.5, 2):
+            with self.subTest(fade_back=seconds):
+                mix = self.duck(voice, music, fade_back=seconds)
+                early, late = 2 + seconds * 0.3, 2 + seconds * 1.3
+                self.assertLess(self.level(mix, 1000, early, early + 0.05), -17)
+                self.assertGreater(self.level(mix, 1000, late, late + 0.05), -15)
+
+    def test_duck_stays_down_in_a_short_pause_between_sentences(self):
+        voice = self.sound("duck-pause.wav", "0.3*sin(2*PI*300*t)*(between(t,0.5,1.5)+between(t,2,3))", 3)
+        mix = self.duck(voice, self.sound("duck-music.wav", self.MUSIC, 4))
+        self.assertLess(self.level(mix, 1000, 1.9, 2), -22)
+
+    def test_duck_length_and_music_volume(self):
+        voice, music = self.sound("duck-voice.wav", self.VOICE, 3), self.sound("duck-music.wav", self.MUSIC, 4)
+        short = self.sound("duck-short.wav", self.MUSIC, 0.5)
+        for track, length, seconds in ((music, "longest", 4), (music, "voice", 3), (short, "longest", 3), (short, "voice", 3)):
+            with self.subTest(length=length, seconds=seconds):
+                samples, rate = self.duck(voice, track, length=length, music_volume=0.5)
+                self.assertAlmostEqual(len(samples[0]) / rate, seconds, delta=0.01)
+                self.assertAlmostEqual(self.level((samples, rate), 1000, 0.1, 0.4), -20, delta=0.5)
+
+    def test_duck_keeps_stereo_music_and_its_sample_rate_under_a_mono_voice(self):
+        music = self.sound("duck-stereo.wav", f"{self.MUSIC}|0", 4, rate=44100)
+        mix = self.duck(self.sound("duck-voice.wav", self.VOICE, 3), music)
+        self.assertEqual((len(mix[0]), mix[1]), (2, 44100))
+        self.assertAlmostEqual(self.level(mix, 1000, 0.5, 0.9, channel=0), -14, delta=0.5)
+        self.assertLess(self.level(mix, 1000, 0.5, 0.9, channel=1), -60)
+        for channel in (0, 1):
+            self.assertAlmostEqual(self.level(mix, 300, 1.3, 1.9, channel), -10.5, delta=0.5)
+
+    def test_duck_does_not_clip_loud_tracks(self):
+        voice = self.sound("duck-loud-voice.wav", "0.95*sin(2*PI*300*t)", 2)
+        music = self.sound("duck-loud-music.wav", "0.95*sin(2*PI*1000*t)", 2)
+        samples = self.duck(voice, music, reduction=1)[0][0]
+        clipped = sum(abs(a) >= 32767 and a == b == c for a, b, c in zip(samples, samples[1:], samples[2:]))
+        self.assertEqual(clipped, 0)
+
+    def test_ogg_from_low_sample_rate_audio(self):
+        for cap, port, path in (("audio.format.convert@1", "audio", self.audio),
+                                ("video.audio.extract@1", "video", self.video)):
+            res = self.invoke(cap, port, path, {"format": "ogg"})
+            props = res["result"]["outputs"]["audio"]["props"]
+            self.assertEqual(props["sample_rate"], 16000)
+            self.assertAlmostEqual(props["duration"], 2, delta=0.1)
+
+    def test_opus_from_mono_audio_at_a_high_bitrate(self):
+        mono = os.path.join(self.tmp, "mono.wav")
+        subprocess.run([FFMPEG, "-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-ac", "1", mono],
+                       check=True, capture_output=True)
+        res = self.invoke("audio.format.convert@1", "audio", mono, {"format": "opus", "bitrate": "320k"})
+        self.assertAlmostEqual(res["result"]["outputs"]["audio"]["props"]["duration"], 1, delta=0.1)
+
+    def test_tone_spec_with_a_byte_order_mark_is_read(self):
+        spec = os.path.join(self.tmp, "marked.json")
+        with open(spec, "w", encoding="utf-8-sig") as f:
+            json.dump({"duration": 0.5}, f)
+        audio = self.invoke("audio.synthesize.tone@1", "spec", spec)["result"]["outputs"]["audio"]
+        self.assertAlmostEqual(audio["props"]["duration"], 0.5, delta=0.05)
+
+    def test_times_past_the_end_are_rejected(self):
+        for cap, port, path, settings in (
+                ("audio.edit.trim@1", "audio", self.audio, {"start": 5, "end": 0}),
+                ("video.timeline.trim@1", "video", self.video, {"start": 5, "end": 0}),
+                ("video.frames.thumbnail@1", "video", self.video, {"time": 5})):
+            with self.subTest(cap=cap):
+                res = self.invoke(cap, port, path, settings)
+                self.assertRegex(res["error"]["message"], r"ValueError: .*2\.0")
+
+    def test_recordings_without_a_stored_duration(self):
+        clip = os.path.join(self.tmp, "recording.webm")
+        voice = os.path.join(self.tmp, "voice.webm")
+        sound = ["-f", "lavfi", "-i", "sine=duration=3", "-c:a", "libopus"]
+        picture = ["-f", "lavfi", "-i", "testsrc=duration=3:size=160x120:rate=10", "-c:v", "libvpx"]
+        for path, args in ((clip, picture[:4] + sound + picture[4:]), (voice, sound)):
+            # -live writes the file the way a browser recorder does, with no duration
+            subprocess.run([FFMPEG, "-v", "error", *args, "-f", "webm", "-live", "1", path],
+                           check=True, capture_output=True)
+
+        def loudness(path):
+            log = subprocess.run([FFMPEG, "-hide_banner", "-ss", "1", "-t", "1", "-i", path, "-vn",
+                                  "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True).stderr
+            return float(log.split("mean_volume:")[1].split()[0])
+
+        audio = self.invoke("audio.edit.fade@1", "audio", voice)["result"]["outputs"]["audio"]
+        self.assertGreater(loudness(audio["path"]), -40)
+        video = self.invoke("video.effects.fade@1", "video", clip)["result"]["outputs"]["video"]
+        self.assertGreater(loudness(video["path"]), -40)
+        frame = subprocess.run([FFMPEG, "-v", "error", "-ss", "1.5", "-i", video["path"], "-frames:v", "1",
+                                "-f", "rawvideo", "-pix_fmt", "gray", "-"], check=True, capture_output=True).stdout
+        self.assertGreater(sum(frame) / len(frame), 60)
+        self.assertIn("result", self.invoke("video.generate.audiogram@1", "audio", voice))
+
     def test_subtitle_convert_and_unsupported_error(self):
         vtt = self.invoke("video.subtitle.convert@1", "subtitle", self.srt, {"format": "vtt"})
         with open(vtt["result"]["outputs"]["subtitle"]["path"], encoding="utf-8") as f:
@@ -364,6 +1017,115 @@ class FFmpegAdapterTests(unittest.TestCase):
 
         bad = self.invoke("video.nope@1", "video", self.video)
         self.assertEqual(bad["error"]["data"]["code"], "provider.unsupported")
+
+    def test_subtitle_encodings(self):
+        cues = "1\n00:00:00,000 --> 00:00:01,000\nCaf\u00e9\n\n2\n00:00:01,000 --> 00:00:02,000\nplain\n"
+        ass = ("[Script Info]\nScriptType: v4.00+\n\n[Events]\n"
+               "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
+               "Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,Caf\u00e9\n"
+               "Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,plain\n")
+        files = {"srt": cues, "vtt": "WEBVTT\n\n" + cues.replace(",", "."), "ass": ass}
+        cases = []
+        for encoding, mark in (("utf-8", ""), ("utf-8", "\ufeff"), ("utf-16-le", "\ufeff"), ("utf-16-be", "\ufeff"),
+                               ("utf-16-le", ""), ("utf-16-be", ""), ("cp1252", "")):
+            for ext, text in files.items():
+                path = os.path.join(self.tmp, f"captions{len(cases)}.{ext}")
+                with open(path, "wb") as f:
+                    f.write((mark + text).replace("\n", "\r\n").encode(encoding))
+                cases.append((encoding, mark, "video.subtitle.convert@1", {"subtitle": path}, {"format": "srt"}))
+                both = {"video": self.video, "subtitle": path}
+                cases.append((encoding, mark, "video.subtitle.add-track@1", both, {"format": "mkv"}))
+                if ext != "ass":
+                    cases.append((encoding, mark, "video.subtitle.burn-in@1", both, {}))
+        responses = self.call(*({"method": "invoke", "params": {
+            "capability": cap, "settings": settings, "output_dir": tempfile.mkdtemp(dir=self.tmp),
+            "inputs": {port: {"path": path} for port, path in inputs.items()},
+        }} for _, _, cap, inputs, settings in cases))
+        frames = set()
+        for (encoding, mark, cap, inputs, _), res in zip(cases, responses):
+            with self.subTest(encoding=encoding, mark=bool(mark), cap=cap, file=os.path.basename(inputs["subtitle"])):
+                if encoding == "cp1252":
+                    self.assertIn("save the file as UTF-8", res["error"]["message"])
+                    continue
+                out, = res["result"]["outputs"].values()
+                if cap == "video.subtitle.burn-in@1":
+                    frames.add(tuple(self.frame(out["path"], 0.5)))
+                    continue
+                shown = subprocess.check_output([FFMPEG, "-v", "error", "-i", out["path"], "-map", "0:s:0",
+                                                 "-f", "srt", "-"]).decode("utf-8")
+                self.assertIn("Caf\u00e9", shown)
+                self.assertIn("plain", shown)
+        self.assertEqual(len(frames), 1)  # the same words are drawn whatever the encoding
+
+    def test_numbered_zip_frames_keep_numeric_order(self):
+        frames = os.path.join(self.tmp, "numbered.zip")
+        colors = {1: "red", 2: "lime", 10: "blue"}
+        with zipfile.ZipFile(frames, "w") as archive:
+            for number, color in colors.items():
+                frame = os.path.join(self.tmp, f"frame_{number}.png")
+                subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "lavfi", "-i",
+                                f"color=c={color}:s=8x8", "-frames:v", "1", frame], check=True)
+                archive.write(frame, f"frame_{number}.png")
+
+        res = self.invoke("video.frames.assemble@1", "frames", frames, {"fps": 1})
+        self.assertIn("result", res)
+        raw = subprocess.check_output([FFMPEG, "-v", "error", "-i", res["result"]["outputs"]["video"]["path"],
+                                       "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        frame_size = 8 * 8 * 3
+        self.assertEqual(len(raw), len(colors) * frame_size)
+        for index, dominant in enumerate(range(3)):
+            offset = index * frame_size + (4 * 8 + 4) * 3
+            pixel = tuple(raw[offset:offset + 3])
+            self.assertGreater(pixel[dominant], 200, pixel)
+            self.assertLess(sum(pixel) - pixel[dominant], 80, pixel)
+
+    def test_mute_vp8_webm_copies_video_without_audio(self):
+        clip = os.path.join(self.tmp, "with audio.webm")
+        subprocess.run([
+            FFMPEG, "-v", "error", "-i", self.video, "-c:v", "libvpx", "-c:a", "libopus", clip,
+        ], check=True, capture_output=True)
+
+        res = self.invoke("video.audio.mute@1", "video", clip)
+        self.assertIn("result", res)
+        video = res["result"]["outputs"]["video"]
+        self.assertEqual(video["format"], "webm")
+        self.assertTrue(video["path"].endswith(".webm"))
+        self.assertFalse(video["props"]["has_audio"])
+
+        def picture_hash(path):
+            return subprocess.check_output([
+                FFMPEG, "-v", "error", "-i", path, "-map", "0:v:0", "-c:v", "copy", "-f", "hash", "-",
+            ])
+
+        self.assertEqual(picture_hash(video["path"]), picture_hash(clip))
+
+    def test_odd_sized_video_re_encodes_to_h264(self):
+        clip = os.path.join(self.tmp, "odd.webm")
+        subprocess.run([
+            FFMPEG, "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15:duration=1",
+            "-f", "lavfi", "-i", "sine=duration=1", "-vf", "scale=161:121",  # testsrc2 itself rounds to even sizes
+            "-c:v", "libvpx-vp9", "-c:a", "libopus", clip,
+        ], check=True, capture_output=True)
+
+        for cap, settings in (("video.format.convert@1", {}), ("video.color.adjust@1", {}),
+                              ("video.timeline.cut-out@1", {"start": 0.2, "end": 0.4})):
+            res = self.invoke(cap, "video", clip, settings)
+            self.assertIn("result", res, cap)
+            props = res["result"]["outputs"]["video"]["props"]
+            self.assertEqual((props["width"], props["height"]), (160, 120), cap)
+
+    def test_cut_out_past_the_end_is_an_error(self):
+        res = self.invoke("video.timeline.cut-out@1", "video", self.video, {"start": 5, "end": 6})
+        self.assertIn("past the end", res["error"]["message"])
+
+    def test_mute_prores_stays_in_mov(self):
+        clip = os.path.join(self.tmp, "edit.mov")
+        subprocess.run([FFMPEG, "-v", "error", "-i", self.video, "-c:v", "prores_ks", "-c:a", "pcm_s16le", clip],
+                       check=True, capture_output=True)
+
+        video = self.invoke("video.audio.mute@1", "video", clip)["result"]["outputs"]["video"]
+        self.assertEqual(video["format"], "mov")
+        self.assertFalse(video["props"]["has_audio"])
 
 
 if __name__ == "__main__":

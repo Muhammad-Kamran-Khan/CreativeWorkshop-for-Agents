@@ -18,6 +18,8 @@ import stat
 import subprocess
 import tarfile
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 
@@ -169,6 +171,46 @@ class SparseSourceTests(unittest.TestCase):
         finally:
             session.close()
 
+    def test_next_call_restarts_a_provider_that_crashed_or_timed_out(self):
+        path = os.path.join(self.provider_dir, "src", "adapter.py")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(
+                "import json, os, sys, time\n"
+                "for line in sys.stdin:\n"
+                "    req = json.loads(line)\n"
+                "    mode = req['params']['settings']['mode']\n"
+                "    if mode == 'crash': os._exit(1)\n"
+                "    if mode == 'hang': time.sleep(30)\n"
+                "    out = os.path.join(req['params']['output_dir'], 'out.txt')\n"
+                "    open(out, 'w').close()\n"
+                "    result = {'outputs': {'out': {'path': out}}}\n"
+                "    print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': result}), flush=True)\n"
+            )
+        spec = importlib.util.spec_from_file_location(
+            "cw_executor_test", os.path.join(ROOT, "modules", "executor-local", "src", "machine.py"))
+        executor_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(executor_mod)
+        store = mock.Mock()
+        store.workspace.side_effect = lambda: tempfile.mkdtemp(dir=self.tmp)
+        executor = executor_mod.Executor(store, self.mod.VenvRuntime(self.state_dir))
+        impl = {"machine": "flaky", "version": "1", "dir": self.provider_dir,
+                "manifest": {"machine": "flaky", "entry": "src/adapter.py"}}
+
+        def run(mode):
+            step = {"impl": impl, "block_id": "x", "version": "1.0", "settings": {"mode": mode},
+                    "deterministic": False, "out_port": "out", "outputs": {"out": {"type": "Text"}}, "where": "x"}
+            return executor.execute(step, {})
+
+        try:
+            with mock.patch.dict(os.environ, CW_PROVIDER_TIMEOUT="5"):
+                for mode, code in (("crash", "runtime.crashed"), ("hang", "runtime.timeout")):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        run(mode)
+                    self.assertEqual(ctx.exception.error["code"], code)
+                    self.assertFalse(run("ok")["cached"])
+        finally:
+            executor.close()
+
     def test_invalid_timeout_fails_before_installing_the_provider(self):
         rt = self.mod.VenvRuntime(self.state_dir)
         for value in ("-1", "nan", "2 minutes"):
@@ -177,6 +219,27 @@ class SparseSourceTests(unittest.TestCase):
                     rt.session({})
                 self.assertEqual(ctx.exception.error["code"], "runtime.invalid-timeout")
                 ensure.assert_not_called()
+
+    def test_concurrent_first_installs_build_the_environment_once(self):
+        with open(os.path.join(self.provider_dir, "requirements.txt"), "w", encoding="utf-8") as f:
+            f.write("example==1.0\n")
+        provider = {"dir": self.provider_dir, "manifest": {"machine": "shared"}}
+        rt = self.mod.VenvRuntime(self.state_dir)
+        builds = []
+
+        def slow_run(command):
+            builds.append(command)
+            os.makedirs(os.path.join(rt.envs, "shared"), exist_ok=True)
+            time.sleep(0.2)
+
+        with mock.patch.object(self.mod, "_run", side_effect=slow_run):
+            threads = [threading.Thread(target=rt.ensure, args=(provider,)) for _ in range(3)]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+        self.assertEqual(len(builds), 2)        # one venv and one install, not three of each
 
     def test_rejects_path_traversal_in_sparse_paths(self):
         for path in ("../outside", "D:/outside", "src/D:outside", "first\nsecond"):

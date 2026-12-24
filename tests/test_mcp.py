@@ -42,6 +42,10 @@ class Protocol(unittest.TestCase):
         self.assertEqual([t["name"] for t in tools], ["search", "describe", "plan", "run", "inspect"])
         for tool in tools:
             self.assertEqual(tool["inputSchema"]["type"], "object")
+            hints = tool["annotations"]
+            for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                self.assertIn(key, hints, f"{tool['name']} missing {key}")
+                self.assertIsInstance(hints[key], bool, f"{tool['name']}.{key} must be bool")
         run = next(tool for tool in tools if tool["name"] == "run")
         self.assertFalse(run["annotations"]["idempotentHint"])
 
@@ -57,6 +61,11 @@ class Protocol(unittest.TestCase):
     def test_malformed_params_do_not_stop_the_server(self):
         for params in ([1], {"name": []}, {"name": "search", "arguments": []}):
             self.assertEqual(self.mcp.handle(request(4, "tools/call", params))["error"]["code"], -32602)
+
+    def test_workspace_setting_expands_home(self):
+        deps = (self.mcp.pipeline, self.mcp.registry, self.mcp.runtime)
+        server = type(self.mcp)(*deps, workspace=os.path.join("~", "project"))
+        self.assertEqual(server.workspace, os.path.realpath(os.path.expanduser(os.path.join("~", "project"))))
 
 
 class Tools(unittest.TestCase):
@@ -84,6 +93,13 @@ class Tools(unittest.TestCase):
         self.assertTrue(all(b["output"] == "Vector" for b in data["blocks"]))
         data, _ = self.call("search", query="PNG to JPG", limit=1)
         self.assertEqual([b["id"] for b in data["blocks"]], ["image.format.convert"])
+
+    def test_search_types_ignore_case_and_reject_unknown_names(self):
+        self.assertEqual(self.call("search", in_type="image", out_type="VECTOR"),
+                         self.call("search", in_type="Image", out_type="Vector"))
+        data, error = self.call("search", in_type="png")
+        self.assertEqual((error, data["code"]), (True, "argument.invalid"))
+        self.assertIn("Image", data["fix"])
 
     def test_describe_shows_settings_and_hides_tools_by_default(self):
         data, error = self.call("describe", block="image.filter.blur")
@@ -136,6 +152,44 @@ class Tools(unittest.TestCase):
                 self.assertNotEqual(a.read(), b.read())
             os.remove(layer)
             self.assertEqual(self.call("plan", **args)[0]["code"], "input.not-found")
+
+    def test_extra_files_may_have_commas_in_their_names(self):
+        os.makedirs(os.path.join(self.work, "Rome, Italy"))
+        for name in ("a, b.png", "Rome, Italy/c.png", "d.png"):
+            shutil.copy(FIXTURE, os.path.join(self.work, name))
+        args = {"target": "image.composite.grid", "files": ["photo.png"], "output_dir": "commas"}
+        data, error = self.call("run", **args, settings={"extra_images": "a, b.png, Rome, Italy/c.png,d.png,"})
+        self.assertFalse(error, data)
+        data, error = self.call("run", **args, settings={"extra_images": "gone.png, d.png"})
+        self.assertEqual(data["code"], "input.not-found")
+        self.assertTrue(data["message"].endswith("gone.png"), data["message"])
+        data, error = self.call("run", **args, settings={"extra_images": "d.png, Rome, Italy/gone.png"})
+        self.assertTrue(data["message"].endswith("gone.png") and "Rome, Italy" in data["message"], data["message"])
+        data, error = self.call("run", **args, settings={"extra_images": "gone.png, lost.png"})
+        self.assertTrue(data["message"].endswith("gone.png"), data["message"])
+        shutil.copy(FIXTURE, os.path.join(self.work, "a.png"))      # "a, b.png" is still read as one name
+        shutil.copy(FIXTURE, os.path.join(self.work, "d.png, e.png"))
+        data, error = self.call("run", **args, settings={"extra_images": "d.png, e.png, a, b.png"})
+        self.assertFalse(error, data)
+
+    def test_blank_extra_file_entries_do_not_select_a_file_starting_with_a_comma(self):
+        shutil.copy(os.path.join(os.path.dirname(FIXTURE), "text-sample.png"), os.path.join(self.work, ",photo.png"))
+        args = {"target": "image.composite.grid", "files": ["photo.png"], "output_dir": "empty-slots"}
+        original, error = self.call("run", **args, settings={"extra_images": "photo.png,photo.png"})
+        self.assertFalse(error, original)
+        repeated, error = self.call("run", **args, settings={"extra_images": "photo.png,,photo.png"})
+        self.assertFalse(error, repeated)
+        with open(original["results"][0]["output"], "rb") as a, open(repeated["results"][0]["output"], "rb") as b:
+            self.assertEqual(a.read(), b.read())
+
+    def test_missing_extra_file_in_a_folder_with_a_dot_and_a_comma(self):
+        os.mkdir(os.path.join(self.work, "Smith.Ltd, Jones, Inc"))
+        name = os.path.join("Smith.Ltd, Jones, Inc", "gone.png")
+        data, error = self.call("plan", target="image.composite.grid", files=["photo.png"],
+                                settings={"extra_images": f"photo.png, {name}, photo.png"})
+        self.assertTrue(error)
+        self.assertEqual(data["code"], "input.not-found")
+        self.assertTrue(data["message"].endswith(name), data["message"])
 
     def test_a_recipe_with_several_outputs_returns_them_all(self):
         with open(os.path.join(self.work, "two.yaml"), "w", encoding="utf-8") as f:
@@ -240,6 +294,15 @@ class RealStdio(unittest.TestCase):
             self.assertTrue(os.path.isfile(replies[2]["result"]["structuredContent"]["results"][0]["output"]))
         finally:
             shutil.rmtree(work)
+
+    def test_lone_surrogate_does_not_stop_the_server(self):
+        script = [request(1, "tools/call", {"name": "describe", "arguments": {"block": "\ud800"}}), request(2, "ping")]
+        done = subprocess.run([sys.executable, os.path.join(ROOT, "assembly", "compose.py")],
+                              env={**os.environ, "CW_ASSEMBLY": ASSEMBLY}, capture_output=True, text=True,
+                              input="\n".join(json.dumps(m) for m in script) + "\n", encoding="utf-8", timeout=300)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        replies = [json.loads(line) for line in done.stdout.splitlines()]
+        self.assertEqual([r["id"] for r in replies], [1, 2])
 
 
 if __name__ == "__main__":

@@ -56,6 +56,44 @@ class TestRembgAdapter(unittest.TestCase):
             self.assertGreater(crop.width, 0)
             self.assertAlmostEqual(crop.width / crop.height, 1.0, delta=0.05)
 
+    def test_input_transparency_is_kept(self):
+        path = os.path.join(self.tmp.name, "logo.png")
+        with Image.open(self.img) as im:
+            rgba = im.convert("RGBA")
+        rgba.paste((20, 40, 140, 0), (65, 65, 95, 95))  # hole inside the subject
+        rgba.save(path)
+        res = adapter.invoke({"capability": "image.background.remove@1", "inputs": {"image": {"path": path, "format": "png"}},
+                              "output_dir": self.tmp.name})
+        with Image.open(res["outputs"]["image"]["path"]) as out:
+            self.assertEqual(out.getpixel((80, 80))[3], 0)
+
+    def test_exif_rotation_is_applied(self):
+        path = os.path.join(self.tmp.name, "phone.jpg")
+        exif = Image.Exif()
+        exif[0x0112] = 6  # stored landscape, displayed portrait
+        Image.new("RGB", (80, 40), (200, 200, 200)).save(path, exif=exif)
+        for cap, key in (("image.background.remove@1", "image"), ("image.segment.subject@1", "mask"),
+                         ("image.geometry.crop-to-subject@1", "image")):
+            with self.subTest(cap=cap):
+                res = adapter.invoke({"capability": cap, "inputs": {"image": {"path": path, "format": "jpeg"}},
+                                      "settings": {"padding": 0.5}, "output_dir": self.tmp.name})
+                with Image.open(res["outputs"][key]["path"]) as out:
+                    self.assertGreater(out.height, out.width)
+
+    def test_cmyk_and_16_bit_inputs(self):
+        cmyk, gray = os.path.join(self.tmp.name, "print.jpg"), os.path.join(self.tmp.name, "gray16.png")
+        Image.new("CMYK", (64, 64), (0, 200, 200, 0)).save(cmyk)
+        Image.new("I;16", (64, 64), 20000).save(gray)
+        for cap, path in (("image.geometry.crop-to-subject@1", cmyk), ("image.background.remove@1", gray)):
+            with self.subTest(cap=cap):
+                res = adapter.invoke({"capability": cap, "inputs": {"image": {"path": path}},
+                                      "output_dir": self.tmp.name})
+                with Image.open(res["outputs"]["image"]["path"]) as out:
+                    if path == gray:
+                        self.assertEqual(out.getpixel((32, 32))[:3], (78, 78, 78))
+                    else:
+                        self.assertEqual(out.mode, "RGB")
+
 
 if __name__ == "__main__":
     unittest.main()

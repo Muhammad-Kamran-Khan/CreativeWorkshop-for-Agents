@@ -27,6 +27,8 @@
     "cut out": "background remove cutout", "remove bg": "background remove", "transparent background": "background remove",
     "black and white": "grayscale", "speech to text": "transcribe speech", "text to speech": "generate speech",
     "read aloud": "generate speech", "read text": "ocr text extract", "scanned page": "ocr text", "turn into": "convert", "change format": "convert format",
+    "word to pdf": "office pdf", "docx to pdf": "office pdf", "excel to pdf": "office pdf", "xlsx to pdf": "office pdf",
+    "powerpoint to pdf": "office pdf", "pptx to pdf": "office pdf",
     "file size": "compress optimize", "smaller file": "compress optimize", "make smaller": "resize compress",
     "make bigger": "upscale resize", "higher resolution": "upscale", "3d model": "3d mesh model",
     "speed up": "speed", "slow down": "speed", "colour blind": "simulate cvd", "color blind": "simulate cvd",
@@ -49,7 +51,7 @@
     photo: "image", photos: "image", picture: "image", pictures: "image", pic: "image", img: "image",
     jpg: "jpeg", movie: "video", film: "video", footage: "video", mp4: "video", song: "audio music", sound: "audio",
     podcast: "audio speech", mp3: "audio", gif: "gif animation", logo: "logo vector trace", icon: "icon vector",
-    watermark: "watermark overlay", subtitle: "subtitles", translate: "transcribe", thumbnail: "thumbnail frames",
+    unlock: "decrypt password", watermark: "watermark overlay", subtitle: "subtitles", translate: "transcribe", thumbnail: "thumbnail frames",
   };
 
   function fold(text) {

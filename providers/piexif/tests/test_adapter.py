@@ -1,10 +1,13 @@
 import json
 import os
+import struct
 import sys
 import tempfile
 import unittest
 import wave
 
+import piexif
+from mutagen.flac import FLAC, Picture
 from mutagen.wave import RiffFile
 from PIL import ExifTags, Image, ImageCms, PngImagePlugin
 
@@ -38,6 +41,21 @@ class TestPiexifAdapter(unittest.TestCase):
                     if ext == "jpg":
                         self.assertEqual(result.info["dpi"], (300, 240))
 
+    def test_strip_keeps_jpeg_quality_and_lossless_webp_pixels(self):
+        image = Image.effect_noise((64, 64), 60).convert("RGB")
+        jpg = os.path.join(self.tmp.name, "fine.jpg")
+        webp = os.path.join(self.tmp.name, "exact.webp")
+        image.save(jpg, quality=97, subsampling=0)
+        image.save(webp, lossless=True)
+        for src in (jpg, webp):
+            with self.subTest(src=src):
+                stripped, _, _ = adapter._strip_metadata(src, self.tmp.name, True, True)
+                with Image.open(src) as original, Image.open(stripped) as result:
+                    if src == jpg:
+                        self.assertEqual(result.quantization, original.quantization)
+                    else:
+                        self.assertEqual(result.tobytes(), original.tobytes())
+
     def test_cmyk_jpeg_replaces_existing_exif(self):
         src = os.path.join(self.tmp.name, "print.jpeg")
         exif = Image.Exif()
@@ -49,6 +67,98 @@ class TestPiexifAdapter(unittest.TestCase):
             self.assertEqual(props["mode"], result.mode)
             self.assertEqual(sum(data.startswith(b"Exif\0\0") for _, data in result.applist), 1)
             self.assertEqual(result.getexif()[ExifTags.Base.DocumentName], "Revised")
+
+    def test_write_keeps_unusual_exif(self):
+        # Make, Orientation, an old Artist, then SceneType stored as BYTE (real cameras do this) and a private tag
+        for order, magic in (("<", b"II*\0"), (">", b"MM\0*")):
+            def entry(tag, kind, count, value):
+                return struct.pack(order + "HHI", tag, kind, count) + value.ljust(4, b"\0")
+
+            def long(value):
+                return struct.pack(order + "I", value)
+
+            main = [entry(0x10F, 129, 4, b"\xc3\xa9a\0"), entry(0x112, 3, 1, struct.pack(order + "H", 6)),
+                    entry(0x13B, 2, 10, long(62)), entry(0x8769, 4, 1, long(72))]
+            photo = [entry(0x9999, 2, 3, b"{}\0"), entry(0xA301, 1, 1, b"\1")]
+            exif = (b"Exif\0\0" + magic + long(8) + struct.pack(order + "H", 4) + b"".join(main) + bytes(4)
+                    + b"Old Name.\0" + struct.pack(order + "H", 2) + b"".join(photo) + bytes(4))
+            for ext in ("jpg", "webp"):
+                with self.subTest(order=order, ext=ext):
+                    src = os.path.join(self.tmp.name, f"phone.{ext}")
+                    Image.new("RGB", (8, 4), "red").save(src, exif=exif)
+                    out, _, _ = adapter._write_metadata(src, self.tmp.name, {"author": "Dana Lee", "title": "A"})
+                    with Image.open(src) as before, Image.open(out) as after:
+                        self.assertEqual(before.getexif().get_ifd(0x8769)[0xA301], after.getexif().get_ifd(0x8769)[0xA301])
+                        self.assertEqual(after.getexif().get_ifd(0x8769)[0x9999], "{}")
+                        self.assertEqual({**before.getexif(), 0x13B: "Dana Lee", 0x10D: "A", 0x8769: 72},
+                                         {**after.getexif(), 0x8769: 72})
+                    with open(out, "rb") as f:
+                        self.assertNotIn(b"Old Name", f.read())
+
+    def test_short_replaced_text_does_not_remain_in_the_old_directory(self):
+        for order, magic in (("<", b"II*\0"), (">", b"MM\0*")):
+            data = magic + struct.pack(order + "IHHHI4sI", 8, 1, 0x13B, 2, 4, b"Mae\0", 0)
+            tagged = adapter._exif_with_tags(data, {0x13B: "Dana"})
+            self.assertNotIn(b"Mae", tagged)
+            self.assertEqual(piexif.load(tagged)["0th"][0x13B], b"Dana")
+
+    def test_write_does_not_erase_text_also_used_by_another_tag(self):
+        # Two fields legitimately refer to the same text.
+        data = (b"II*\0" + struct.pack("<IH", 8, 2) + struct.pack("<HHII", 0x10D, 2, 6, 38)
+                + struct.pack("<HHII", 0x13B, 2, 6, 38) + bytes(4) + b"Alice\0")
+        tags = piexif.load(adapter._exif_with_tags(data, {0x13B: "Dana"}))["0th"]
+        self.assertEqual((tags[0x10D], tags[0x13B]), (b"Alice", b"Dana"))
+
+    def test_write_refuses_unreadable_exif_instead_of_discarding_it(self):
+        for data in (b"Exif\0\0II*\0\x08", b"II*\0" + struct.pack("<IH", 8, 1) +
+                     struct.pack("<HHII", 0x13B, 2, 8, 2) + bytes(4)):
+            with self.assertRaisesRegex(ValueError, "EXIF"):
+                adapter._exif_with_tags(data, {0x13B: "Dana"})
+
+    def test_edit_never_blanks_a_tiff_strip(self):
+        src = os.path.join(self.tmp.name, "strip.tif")
+        image = Image.new("L", (8, 2), 70)
+        image.save(src, tiffinfo={0x13B: "Old Name"})
+        with Image.open(src) as im:
+            strip = im.tag_v2[273][0]
+        with open(src, "rb") as f:
+            data = bytearray(f.read())
+        artist = data.index(struct.pack("<HHI", 0x13B, 2, 9))
+        struct.pack_into("<I", data, artist + 8, strip)
+        with open(src, "wb") as f:
+            f.write(data)
+        out, _, _ = adapter._write_metadata(src, self.tmp.name, {"author": "Lee"})
+        with Image.open(out) as result:
+            self.assertEqual(result.tobytes(), image.tobytes())
+            self.assertEqual(result.tag_v2[0x13B], "Lee")
+
+    def test_tiff_write_keeps_camera_details_and_pixels(self):
+        src = os.path.join(self.tmp.name, "scan.tif")
+        exif = Image.Exif()
+        exif[0x112] = 6
+        exif.get_ifd(0x8769)[0x9003] = "2024:01:02 03:04:05"
+        exif.load(exif.tobytes())  # Pillow writes this part to a TIFF only when it was read from a file
+        Image.effect_noise((32, 16), 90).convert("RGB").save(src, exif=exif, dpi=(300, 300))
+        out, _, props = adapter._write_metadata(src, self.tmp.name, {"author": "Dana", "title": "Scan"})
+        with Image.open(src) as before, Image.open(out) as after:
+            self.assertEqual({**before.tag_v2, 0x13B: "Dana", 0x10D: "Scan"}, dict(after.tag_v2))
+            self.assertEqual(dict(after.getexif().get_ifd(0x8769)), {0x9003: "2024:01:02 03:04:05"})
+            self.assertEqual(before.tobytes(), after.tobytes())
+            self.assertEqual((props["width"], props["height"]), (16, 32))
+
+    def test_full_jpeg_metadata_is_reported(self):
+        exif = piexif.dump({"Exif": {piexif.ExifIFD.MakerNote: bytes(65400)}})
+        Image.new("RGB", (8, 8)).save(self.jpg, exif=exif)
+        with self.assertRaisesRegex(ValueError, "fills the space a JPEG allows"):
+            adapter._write_metadata(self.jpg, self.tmp.name, {"author": "Dana " * 60})
+
+    def test_read_reports_tiff_title_and_author(self):
+        src = os.path.join(self.tmp.name, "scan.tiff")
+        Image.new("RGB", (8, 8)).save(src)
+        tagged, _, _ = adapter._write_metadata(src, self.tmp.name, {"title": "Scan", "author": "Alice"})
+        tags = adapter._read_metadata(tagged)["tags"]["exif"]
+        self.assertEqual((tags["0th.DocumentName"], tags["0th.Artist"]), ("Scan", "Alice"))
+        self.assertNotIn("0th.StripOffsets", tags)
 
     def test_png_edits_keep_palette_transparency_and_unrelated_text(self):
         src = os.path.join(self.tmp.name, "indexed.png")
@@ -66,6 +176,19 @@ class TestPiexifAdapter(unittest.TestCase):
             with Image.open(stripped) as result, Image.open(src) as original:
                 self.assertEqual(result.text, {})
                 self.assertEqual(result.convert("RGBA").tobytes(), original.convert("RGBA").tobytes())
+
+    def test_png_edits_keep_exif_and_resolution(self):
+        src = os.path.join(self.tmp.name, "rotated.png")
+        exif = Image.Exif()
+        exif[0x112] = 6
+        exif.get_ifd(0x8769)[0x9003] = "2024:01:02 03:04:05"
+        Image.new("RGB", (8, 4), "red").save(src, exif=exif, dpi=(300, 300))
+        out, _, _ = adapter._write_metadata(src, self.tmp.name, {"author": "Dana"})
+        with Image.open(src) as before, Image.open(out) as after:
+            before.load(), after.load()
+            self.assertEqual(after.info["exif"], before.info["exif"])
+            self.assertEqual(after.info["dpi"], before.info["dpi"])
+            self.assertEqual(after.text["Author"], "Dana")
 
     def test_metadata_edits_cannot_silently_drop_frames_or_pass_through(self):
         path = os.path.join(self.tmp.name, "animated.png")
@@ -97,6 +220,25 @@ class TestPiexifAdapter(unittest.TestCase):
         self.assertEqual(adapter._read_metadata(stripped)["tags"], {})
         with open(stripped, "rb") as f:
             self.assertEqual(f.read(), original)
+
+    def test_strip_removes_flac_artwork(self):
+        path = os.path.join(self.tmp.name, "song.flac")
+        # a FLAC header alone: 44.1 kHz, stereo, 16-bit, no samples
+        info = (4096).to_bytes(2, "big") * 2 + bytes(6) + (44100 << 44 | 1 << 41 | 15 << 36).to_bytes(8, "big") + bytes(16)
+        with open(path, "wb") as f:
+            f.write(b"fLaC\x80" + len(info).to_bytes(3, "big") + info)
+        song = FLAC(path)
+        song["artist"] = ["Jane Roe"]
+        cover = Picture()
+        cover.type, cover.mime, cover.desc, cover.data = 3, "image/jpeg", "Jane at home", b"\xff\xd8\xff\xd9"
+        song.add_picture(cover)
+        song.save()
+        stripped, _, _ = adapter._strip_metadata(path, self.tmp.name, True, True)
+        clean = FLAC(stripped)
+        self.assertFalse(clean.tags)
+        self.assertEqual(clean.pictures, [])
+        with open(stripped, "rb") as f:
+            self.assertNotIn(b"Jane", f.read())
 
     def test_write_read_strip(self):
         out_dir = os.path.join(self.tmp.name, "out")
@@ -136,6 +278,27 @@ class TestPiexifAdapter(unittest.TestCase):
         with open(rr2["outputs"]["metadata"]["path"], encoding="utf-8") as f:
             meta2 = json.load(f)
         self.assertNotIn("exif", meta2["tags"])
+
+    def test_tiff_write_keeps_existing_text_tags(self):
+        src = os.path.join(self.tmp.name, "owned.tif")
+        Image.new("RGB", (8, 8)).save(src, tiffinfo={ExifTags.Base.Artist: "José".encode("utf-8"),
+                                                     ExifTags.Base.Copyright: "(c) Alice",
+                                                     ExifTags.Base.PageName: "Cover"})
+        tagged, _, _ = adapter._write_metadata(src, self.tmp.name, {"title": "Scan"})
+        with Image.open(tagged) as out:
+            self.assertEqual(out.tag_v2[ExifTags.Base.PageName], "Cover")
+        tags = adapter._read_metadata(tagged)["tags"]["exif"]
+        self.assertEqual((tags["0th.DocumentName"], tags["0th.Artist"], tags["0th.Copyright"]),
+                         ("Scan", "José", "(c) Alice"))
+
+    def test_tiff_text_keeps_non_ascii_characters(self):
+        src = os.path.join(self.tmp.name, "scan.tif")
+        Image.new("RGB", (8, 8)).save(src)
+        tagged, _, _ = adapter._write_metadata(src, self.tmp.name, {"title": "Café 日本", "author": "José"})
+        with Image.open(tagged) as result:
+            tags = result.getexif()
+            for tag, expected in ((ExifTags.Base.DocumentName, "Café 日本"), (ExifTags.Base.Artist, "José")):
+                self.assertEqual(tags[tag].encode("latin-1").decode("utf-8"), expected)
 
 
 if __name__ == "__main__":

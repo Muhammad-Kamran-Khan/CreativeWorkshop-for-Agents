@@ -1,0 +1,9 @@
+recipe: video.transform.reframe-smart
+version: 1.0.0
+summary: Turn a video vertical (9:16) with the crop following people's faces; shots without faces keep the whole picture over blur.
+inputs: { video: Video }
+outputs:
+  video: { type: Video, from: $framed }
+steps:
+  faces:  { use: video.analyze.track-faces, in: $inputs.video }
+  framed: { use: video.transform.reframe,   in: { video: $inputs.video, faces: $faces }, with: { aspect: "9:16", mode: follow, width: 1080 } }

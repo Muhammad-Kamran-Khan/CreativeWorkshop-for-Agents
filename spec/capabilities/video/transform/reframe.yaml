@@ -1,10 +1,14 @@
 capability: video.transform.reframe
-version: 1.0.0
-summary: Reframe a video to a new aspect ratio (9:16, 1:1, 16:9, 4:5) by cropping, letterboxing, or blurred background fill.
+version: 1.1.0
+summary: Reframe a video to a new aspect ratio (9:16, 1:1, 16:9, 4:5) by cropping, following faces, letterboxing, or blurred background fill.
 inputs:
   video:
     type: Video
     primary: true
+  faces:
+    type: Data
+    optional: true
+    description: where the faces are, from video.analyze.track-faces; needed by follow
 outputs:
   video:
     type: Video
@@ -20,8 +24,9 @@ settings:
     - crop
     - pad
     - blur
+    - follow
     default: crop
-    description: crop trims edges; pad adds black bars; blur fills background
+    description: crop trims edges; pad adds black bars; blur fills background; follow keeps faces in the crop and shows the whole picture when they do not fit
   width:
     type: integer
     minimum: 64

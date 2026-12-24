@@ -5,7 +5,7 @@ description: Local offline creative and graphics toolbox for photo editing, AI b
 
 # CreativeWorkshop
 
-Give your AI agent every open-source graphics and creative engine locally, with zero cloud uploads and zero manual tool hunting.
+Give your AI agent 200+ local graphics and creative tools built on open-source engines, with zero cloud uploads and zero manual tool hunting.
 
 ## 1. Locate or Install CreativeWorkshop (One Folder)
 
@@ -67,12 +67,13 @@ Never guess capability names or flags. Always discover, inspect, plan, and run:
 | Speech to timed captions, 99 languages | `audio.transcribe.subtitles` |
 | Captions where each word lights up | `video.subtitle.burn-in --subtitle words.vtt --style highlight --font-size 0` |
 | Will Reels, Shorts and TikTok accept this video? | `video.analyze.social-ready` |
-| 9:16 vertical Reel / TikTok / Shorts reframe | `recipes/video/social/vertical-reel.yaml` |
+| Vertical 9:16 crop that follows people's faces | `video.transform.reframe-smart` |
+| 9:16 vertical Reel / TikTok / Shorts, whole picture over blur | `recipes/video/social/vertical-reel.yaml` |
 | Video compression with web fast-start | `video.encode.compress` |
 | Broadcast podcast cleanup & LUFS loudness | `recipes/audio/podcast/clean-and-loud.yaml` |
-| Scanned PDF OCR to Markdown | `recipes/document/ocr/scan-to-markdown.yaml` |
+| Scanned PDF OCR to Markdown | `recipes/document/scan/to-markdown.yaml` |
 | PDF digital signing & verification | `document.sign.apply` / `document.sign.verify` |
-| Watertight 3D mesh repair (GLB/OBJ/STL/3MF) | `recipes/3d/mesh/ready-mesh.yaml` |
+| Watertight 3D mesh repair (GLB/OBJ/STL/3MF) | `recipes/3d/print/ready-mesh.yaml` |
 | WOFF2 web font subsetting | `recipes/font/web/optimize-latin.yaml` |
 | Rig a layered character (PSD or Illustrator) for After Effects: AI-placed joints, IK/FK, bendy limbs, tail and hair, walk cycle | `animation.character.rig-after-effects` |
 | Privacy-safe EXIF metadata stripping | `recipes/image/privacy/clean-share.yaml` |

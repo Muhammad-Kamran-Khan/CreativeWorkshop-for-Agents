@@ -94,6 +94,13 @@ def validate_qa(inp, s, out_dir):
 
     summary = report["summary"]
     results = report["results"]
+    # A font fontspector cannot load still passes its family checks, with none filed under the file.
+    if not any(os.path.basename(k) == os.path.basename(inp) for k in results):
+        _remove(report_path)
+        raise RuntimeError(
+            "this font could not be loaded, so it was not checked; use a .ttf or .otf file, "
+            "or convert it with font.convert.desktop first"
+        )
     worst = _worst_status(summary)
     report["worst_status"] = worst
     report["profile"] = profile

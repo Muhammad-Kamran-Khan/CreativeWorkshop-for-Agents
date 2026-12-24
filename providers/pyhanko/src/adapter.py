@@ -16,6 +16,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
 from pyhanko.keys.pemder import load_certs_from_pemder
+from pyhanko.pdf_utils.crypt import AuthStatus
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.pdf_utils.misc import PdfReadError
 from pyhanko.pdf_utils.reader import PdfFileReader
@@ -237,11 +238,19 @@ def _sign_document(src, s, out_dir):
         try:
             with open(src, "rb") as inf, open(out, "wb") as outf:
                 writer = IncrementalPdfFileWriter(inf)
+                # owner-password-only PDFs open with an empty password
+                if writer.prev.encrypted and writer.encrypt("").status == AuthStatus.FAILED:
+                    raise ProviderError("pyhanko could not open this encrypted PDF without a password",
+                                        code="input.encrypted",
+                                        fix="remove the encryption with document.pdf.decrypt, then sign")
                 for _, _, ref in fields.enumerate_sig_fields(writer, filled_status=False, with_name=field_name):
                     seed = ref.get_object().get("/SV")
                     if seed is not None and fields.SigSeedValueSpec.from_pdf_object(seed).timestamp_required:
                         raise SigningError("this field requires a timestamp, which is unavailable offline")
                 signers.sign_pdf(writer, metadata, signer, output=outf)
+        except ProviderError:
+            _discard(out)
+            raise
         except SigningError as exc:
             _discard(out)
             if "appears to be filled already" in str(exc):
@@ -386,6 +395,8 @@ def _verify_document(src, s, out_dir):
     try:
         with open(src, "rb") as f:
             reader = PdfFileReader(f)
+            if reader.encrypted:
+                reader.decrypt("")
             signatures = [_inspect_signature(sig, context) for sig in reader.embedded_regular_signatures]
             timestamp_count = len(reader.embedded_timestamp_signatures)
     except ProviderError:

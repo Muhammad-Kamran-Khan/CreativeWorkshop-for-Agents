@@ -87,16 +87,22 @@ def _parts(psd):
             if not layer.is_visible():
                 continue
             l, t, r, b = layer.bbox
-            if layer.is_group() and _tag_name(layer.name) == layer.name:
+            tag = _tag_name(layer.name)
+            # 'face' or 'tail' translates to itself, which still names a body part
+            if layer.is_group() and tag == layer.name and tag not in {*WORDS.values(), "back hair"}:
                 walk(layer)
                 continue
             if r <= l or b <= t:
                 continue
-            image = layer.composite() if layer.is_group() else (layer.topil() or layer.composite())
+            # topil() is the raw pixels: only composite() applies the layer's mask and opacity
+            raw = not (layer.is_group() or layer.has_mask() or layer.opacity < 255)
+            image = (layer.topil() if raw else None) or layer.composite()
             if image is None:
                 continue
-            out.append({"name": layer.name, "x": l, "y": t, "width": r - l, "height": b - t,
-                        "image": image.convert("RGBA")})
+            image = image.convert("RGBA")
+            if not image.getchannel("A").getbbox():          # masked out or at 0% opacity: nothing to rig
+                continue
+            out.append({"name": layer.name, "x": l, "y": t, "width": r - l, "height": b - t, "image": image})
     walk(psd)
     return out
 
@@ -155,10 +161,11 @@ def _grow(m, r):
 def _contact(a, b):
     """Centre of where two pieces touch or overlap: the pivot an animator would set."""
     import numpy as np
-    box = (min(a["x"], b["x"]) - 8, min(a["y"], b["y"]) - 8,
-           max(a["x"] + a["width"], b["x"] + b["width"]) + 8, max(a["y"] + a["height"], b["y"] + b["height"]) + 8)
-    ma, mb = _alpha(a, box), _alpha(b, box)
     r = max(2, int(0.04 * min(a["width"], a["height"], b["width"], b["height"])))
+    pad = r + 1                                      # np.roll wraps around: keep the grown art off the edges
+    box = (min(a["x"], b["x"]) - pad, min(a["y"], b["y"]) - pad,
+           max(a["x"] + a["width"], b["x"] + b["width"]) + pad, max(a["y"] + a["height"], b["y"] + b["height"]) + pad)
+    ma, mb = _alpha(a, box), _alpha(b, box)
     touch = _grow(ma, r) & _grow(mb, r)
     ys, xs = np.nonzero(touch)
     if not len(xs):

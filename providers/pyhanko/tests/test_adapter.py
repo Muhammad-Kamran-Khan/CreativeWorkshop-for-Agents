@@ -18,6 +18,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import adapter  # noqa: E402
 from pyhanko.pdf_utils import generic
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+from pyhanko.pdf_utils.reader import PdfFileReader
+from pyhanko.pdf_utils.writer import copy_into_new_writer
 from pyhanko.sign import fields, signers
 from pyhanko.sign.timestamps import DummyTimeStamper, HTTPTimeStamper
 
@@ -390,6 +392,21 @@ class PyhankoTests(unittest.TestCase):
         self.assertEqual(second_sig["reason"], "Approve")
         self.assertEqual(second_sig["location"], "Paris")
         self.assertEqual(second_sig["summary"], "INTACT:UNTRUSTED,UNTOUCHED")
+
+    def test_sign_encrypted_pdf(self):
+        def encrypted(name, user_password):
+            path = os.path.join(self.tmp, name)
+            with open(SAMPLE, "rb") as src, open(path, "wb") as out:
+                writer = copy_into_new_writer(PdfFileReader(src))
+                writer.encrypt("owner-password", user_password)
+                writer.write(out)
+            return path
+
+        response = self.invoke("document.sign.apply@1", document=encrypted("owner-only.pdf", ""))
+        _, report = self.verify(response["outputs"]["document"]["path"])
+        self.assertTrue(report["valid"], report)
+
+        self.assert_error("document.sign.apply@1", {}, encrypted("user.pdf", "secret"), "input.encrypted")
 
     def test_verify_report_is_reproducible(self):
         signed = self.invoke("document.sign.apply@1", {"field_name": "Stable"})["outputs"]["document"]["path"]

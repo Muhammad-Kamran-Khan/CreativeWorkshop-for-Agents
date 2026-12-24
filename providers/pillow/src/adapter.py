@@ -7,7 +7,9 @@ import io
 import json
 import math
 import os
+import re
 import sys
+import unicodedata
 import zipfile
 
 import PIL
@@ -29,8 +31,10 @@ PROVIDER = "pillow"
 
 # ---------------------------------------------------------------- helpers
 
-def _open(ref):
+def _open(ref, *, require_single_frame=False):
     with Image.open(ref["path"]) as im:
+        if require_single_frame and getattr(im, "n_frames", 1) > 1:
+            raise ValueError("Format conversion requires a single-frame image to avoid losing pages or frames")
         fmt = im.format
         info = dict(im.info)
         im.load()
@@ -44,21 +48,73 @@ def _has_alpha(image):
     return image.has_transparency_data
 
 
+def _to_8bit(image):
+    """Scale 16-bit grays to 8-bit; Pillow's own convert() clips them to white."""
+    if not image.mode.startswith("I;16"):
+        return image
+    samples = image.convert("I")
+    transparent = samples.info.pop("transparency", None)
+    image = samples.point(lambda value: (value + 128) / 257).convert("L")
+    if transparent is not None:
+        alpha = [255] * 65536
+        alpha[transparent] = 0
+        image.putalpha(samples.point(alpha, "L"))
+    return image
+
+
+def _to_rgb(image):
+    """Expand palette, 1-bit and CMYK pixels, which many operations and PNG cannot handle."""
+    if image.mode in ("P", "PA"):
+        return image.convert("RGBA" if _has_alpha(image) else "RGB")
+    if image.mode == "1" and not _has_alpha(image):
+        return image.convert("L")
+    if image.mode != "CMYK":
+        return image
+    result = _convert_to_srgb_losslessly(image)
+    if result.mode == "CMYK":  # no usable profile
+        result = result.convert("RGB")
+    result.info.pop("icc_profile", None)
+    return result
+
+
 def _props(image, fmt):
     return {"width": image.width, "height": image.height, "mode": image.mode,
             "has_alpha": _has_alpha(image), "format": fmt}
 
 
-def _save(image, output_dir, fmt="png", quality=90, name="image"):
-    path = os.path.join(output_dir, f"{name}.{'jpg' if fmt == 'jpeg' else fmt}")
-    if fmt == "jpeg" and _has_alpha(image):
+def _for_jpeg(image):
+    """JPEG has no transparency: lay transparent pixels on white, as a viewer would show them."""
+    if _has_alpha(image):
         background = Image.new("RGB", image.size, (255, 255, 255))
         rgba = image.convert("RGBA")
         background.paste(rgba, mask=rgba.getchannel("A"))
-        image = background
-    elif fmt == "jpeg" and image.mode not in ("RGB", "L"):
-        image = image.convert("RGB")
-    options = {"quality": quality} if fmt in ("jpeg", "webp") else {}
+        return background
+    if image.mode not in ("RGB", "L"):
+        return image.convert("RGB")
+    return image
+
+
+def _rgb_profile(image):
+    """The embedded RGB colour profile, unless the pixels are no longer the RGB it describes."""
+    profile = image.info.get("icc_profile")
+    return profile if profile and profile[16:20] == b"RGB " and image.mode in ("P", "RGB", "RGBA") else None
+
+
+def _profile_options(image, fmt):
+    """Pillow embeds the profile in PNG and TIFF by itself, but only on request in JPEG and WebP."""
+    profile = _rgb_profile(image) if fmt in ("jpeg", "webp") else None
+    return {"icc_profile": profile} if profile else {}
+
+
+def _save(image, output_dir, fmt="png", quality=90, name="image"):
+    path = os.path.join(output_dir, f"{name}.{'jpg' if fmt == 'jpeg' else fmt}")
+    options = _profile_options(image, fmt)
+    if fmt == "jpeg":
+        image = _for_jpeg(image)
+    elif fmt == "webp" and image.mode == "RGB" and _has_alpha(image):
+        image = image.convert("RGBA")
+    if fmt in ("jpeg", "webp"):
+        options["quality"] = quality
     image.save(path, fmt.upper(), **options)
     return {"path": path, "format": fmt, "props": _props(image, fmt)}
 
@@ -162,7 +218,7 @@ def flip(image, s):
 
 
 def _border_mask(image, tolerance):
-    rgb = image.convert("RGB")
+    rgb = _to_8bit(image).convert("RGB")
     border = Image.new("RGB", rgb.size, rgb.getpixel((0, 0)))
     red, green, blue = ImageChops.difference(rgb, border).split()
     return ImageChops.lighter(ImageChops.lighter(red, green), blue).point(
@@ -202,9 +258,9 @@ def pad(image, s):
                 ratio = aw / ah
             else:
                 ratio = float(aspect_str)
-            if ratio <= 0:
+            if not math.isfinite(ratio) or ratio <= 0:
                 raise ValueError
-        except ValueError:
+        except (ValueError, ZeroDivisionError, OverflowError):
             raise ValueError(f"invalid aspect ratio {aspect_str!r}; use e.g. 1:1 or 16:9") from None
         if w / h > ratio:
             target_w, target_h = w, max(h, round(w / ratio))
@@ -243,12 +299,27 @@ def posterize(image, s):
     return _on_color(image, lambda im: ImageOps.posterize(im, s["bits"]))
 
 
+def _visible(image):
+    """A mask of the pixels that can be seen, or None when all of them can."""
+    if not _has_alpha(image):
+        return None
+    return image.convert("RGBA").getchannel("A").point(lambda a: 255 if a else 0)
+
+
+def _visible_stat(image, rgb):
+    """Statistics for visible pixels, or None if there are no samples."""
+    mask = _visible(image)
+    if mask is not None and mask.getbbox() is None:
+        return None
+    return ImageStat.Stat(rgb, mask)
+
+
 def auto_enhance(image, s):
     mode = s.get("mode", "autocontrast")
     cutoff = float(s.get("cutoff", 1))
     if mode == "equalize":
-        return _on_color(image, ImageOps.equalize)
-    return _on_color(image, lambda im: ImageOps.autocontrast(im, cutoff=cutoff))
+        return _on_color(image, lambda im: ImageOps.equalize(im, mask=_visible(image)))
+    return _on_color(image, lambda im: ImageOps.autocontrast(im, cutoff=cutoff, mask=_visible(image)))
 
 
 def brightness_contrast(image, s):
@@ -331,8 +402,8 @@ def levels(image, s):
     return _on_rgb(image, lambda rgb: _apply_channel_lut(rgb, lut, channel))
 
 
-def _otsu_threshold(gray_image):
-    hist = gray_image.histogram()[:256]
+def _otsu_threshold(gray_image, mask=None):
+    hist = gray_image.histogram(mask)[:256]
     total = sum(hist)
     if total == 0:
         return 128
@@ -358,7 +429,7 @@ def threshold(image, s):
     gray = image.convert("L")
     # Otsu returns the top of the darker class, so auto needs one past it;
     # otherwise that whole class lands on the white side.
-    cutoff = _otsu_threshold(gray) + 1 if s.get("auto") else int(s.get("level", 128))
+    cutoff = _otsu_threshold(gray, _visible(image)) + 1 if s.get("auto") else int(s.get("level", 128))
     binary = gray.point(lambda v: 255 if v >= cutoff else 0)
     if _has_alpha(image):
         out = binary.convert("LA")
@@ -396,7 +467,9 @@ def white_balance(image, s):
     strength = float(s.get("strength", 1.0))
 
     def _op(rgb):
-        stat = ImageStat.Stat(rgb)
+        stat = _visible_stat(image, rgb)
+        if stat is None:
+            return rgb
         if method == "white-patch":
             refs = [max(1.0, float(hi)) for _, hi in stat.extrema]
             target = max(refs)
@@ -416,15 +489,31 @@ def white_balance(image, s):
 # ---------------------------------------------------------------- filters & colour
 
 def blur(image, s):
-    return image.filter(ImageFilter.GaussianBlur(s["radius"]))
+    gaussian = ImageFilter.GaussianBlur(s["radius"])
+    if not _has_alpha(image):
+        return image.filter(gaussian)
+    # Weight colours by opacity, or the hidden colour of transparent pixels bleeds into the edges.
+    return image.convert("RGBA").convert("RGBa").filter(gaussian).convert("RGBA")
 
 
 def sharpen(image, s):
-    return image.filter(ImageFilter.UnsharpMask(
-        radius=float(s.get("radius", 2.0)),
-        percent=int(s.get("percent", 150)),
-        threshold=int(s.get("threshold", 3)),
-    ))
+    radius = float(s.get("radius", 2.0))
+    unsharp = ImageFilter.UnsharpMask(radius=radius, percent=int(s.get("percent", 150)),
+                                      threshold=int(s.get("threshold", 3)))
+    if not _has_alpha(image):
+        return image.filter(unsharp)
+    # Continue the visible colours under transparent pixels, or their hidden colour outlines every edge.
+    rgba, visible = image.convert("RGBA"), _visible(image)
+    rgb = rgba.convert("RGB")
+    if visible.getbbox() is None:
+        return image.copy()
+    nearby = rgba.convert("RGBa").filter(ImageFilter.GaussianBlur(radius)).convert("RGBA")
+    # Far from the artwork too little is left of its colour to read, so fade to the average.
+    average = Image.new("RGB", rgb.size, tuple(round(v) for v in ImageStat.Stat(rgb, visible).mean))
+    under = Image.composite(nearby.convert("RGB"), average, nearby.getchannel("A").point(lambda a: min(255, a * 32)))
+    result = Image.composite(Image.composite(rgb, under, visible).filter(unsharp), rgb, visible)
+    result.putalpha(rgba.getchannel("A"))
+    return result.convert("LA") if image.mode in ("L", "LA") else result
 
 
 def pixelate(image, s):
@@ -486,18 +575,21 @@ def convert_profile(image, s):
 
 # ---------------------------------------------------------------- composite & typeset
 
+def _round_corners(image, radius):
+    rgba = image.convert("RGBA")
+    mask = Image.new("L", rgba.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle([(0, 0), (rgba.width - 1, rgba.height - 1)], radius=radius, fill=255)
+    rgba.putalpha(ImageChops.darker(rgba.getchannel("A"), mask))
+    return rgba
+
+
 def border(image, s):
     bw = int(s.get("width", 16))
     radius = int(s.get("radius", 0))
     rgba_color = _parse_color(s.get("color", "#ffffff"))
     src = image
     if radius > 0:
-        rgba = src.convert("RGBA")
-        mask = Image.new("L", rgba.size, 0)
-        ImageDraw.Draw(mask).rounded_rectangle([(0, 0), (rgba.width - 1, rgba.height - 1)], radius=radius, fill=255)
-        alpha = ImageChops.darker(rgba.getchannel("A"), mask)
-        rgba.putalpha(alpha)
-        src = rgba
+        src = _round_corners(src, radius)
     if bw <= 0:
         return src
     use_alpha = rgba_color[3] < 255 or _has_alpha(src)
@@ -507,11 +599,42 @@ def border(image, s):
         canvas.alpha_composite(src.convert("RGBA"), (bw, bw))
     else:
         canvas.paste(src.convert("RGB"), (bw, bw))
-    return canvas
+    return _round_corners(canvas, radius) if radius > 0 else canvas
+
+
+def _plain_text(text):
+    """Write tabs and other odd spaces as a space and drop invisible marks: the built-in font shows a box for them."""
+    kept = []
+    for char in text.replace("\r\n", "\n"):
+        kind = unicodedata.category(char)
+        if char == "\t" or kind == "Zs":
+            char = " "
+        elif char in "\r\v\f\x85" or kind in ("Zl", "Zp"):
+            char = "\n"
+        elif kind == "Cf" or "\ufe00" <= char <= "\ufe0f":  # the last ones only pick a style, as after an emoji
+            char = ""
+        kept.append(char)
+    return "".join(kept)
+
+
+def _text_font(size, text):
+    """The built-in font, once it is known to draw the whole text: it shows a crossed box for what it lacks."""
+    font = ImageFont.load_default(size=size)
+
+    def drawn(char):
+        mask = font.getmask(char)
+        return mask.size, bytes(mask)
+
+    box = drawn("\uffff")
+    missing = "".join(c for c in dict.fromkeys(text) if c != "\n" and drawn(c) == box)
+    if missing:
+        raise ValueError(f"the built-in font cannot draw these characters: {missing[:20]!r}. "
+                         "Use unaccented letters, digits and basic punctuation")
+    return font
 
 
 def composite_text(image, s):
-    text = str(s.get("text", "Sample text"))
+    text = _plain_text(str(s.get("text", "Sample text")))
     size = int(s.get("size", 32))
     fill = _parse_color(s.get("color", "#ffffff"))
     stroke_w = int(s.get("stroke_width", 2))
@@ -522,7 +645,7 @@ def composite_text(image, s):
     base = image.convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    font = ImageFont.load_default(size=size)
+    font = _text_font(size, text)
     bbox = draw.multiline_textbbox((0, 0), text, font=font, stroke_width=stroke_w)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     avail_w = max(0, base.width - tw - 2 * margin)
@@ -536,7 +659,7 @@ def composite_text(image, s):
 
 
 def watermark(image, s):
-    text = str(s.get("text", "WATERMARK"))
+    text = _plain_text(str(s.get("text", "WATERMARK")))
     opacity = float(s.get("opacity", 0.35))
     size = int(s.get("size", 28))
     r, g, b, _ = _parse_color(s.get("color", "#ffffff"))
@@ -546,7 +669,7 @@ def watermark(image, s):
     base = image.convert("RGBA")
     overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
     draw = ImageDraw.Draw(overlay)
-    font = ImageFont.load_default(size=size)
+    font = _text_font(size, text)
     bbox = draw.textbbox((0, 0), text, font=font)
     tw, th = max(1, bbox[2] - bbox[0]), max(1, bbox[3] - bbox[1])
 
@@ -571,14 +694,14 @@ def watermark(image, s):
 
 def typeset_text_image(text_path, s, output_dir):
     with open(text_path, encoding="utf-8") as f:
-        text = f.read().strip() or " "
+        text = _plain_text(f.read()).strip() or " "
     size = int(s.get("size", 36))
     fg = _parse_color(s.get("color", "#111111"))
     bg = _parse_color(s.get("background", "#ffffff"))
     pad_px = int(s.get("padding", 32))
     align = s.get("align", "left")
 
-    font = ImageFont.load_default(size=size)
+    font = _text_font(size, text)
     scratch = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
     # Center and right alignment report float extents; the canvas needs ints.
     bbox = tuple(round(v) for v in scratch.multiline_textbbox((0, 0), text, font=font, align=align))
@@ -596,8 +719,10 @@ def typeset_text_image(text_path, s, output_dir):
 
 def analyze_histogram(image, output_dir):
     rgb = image.convert("RGB")
-    stat = ImageStat.Stat(rgb)
-    raw = rgb.histogram()
+    stat = _visible_stat(image, rgb)  # colours hidden behind transparent pixels are not part of the picture
+    if stat is None:
+        raise ValueError("the image is fully transparent, so it has no colours to measure")
+    raw = stat.h
     channels = {}
     for idx, name in enumerate(("red", "green", "blue")):
         channels[name] = {
@@ -618,10 +743,17 @@ def analyze_histogram(image, output_dir):
 
 def analyze_palette(image, s, output_dir):
     n_colors = int(s.get("colors", 6))
-    rgb = image.convert("RGB")
+    rgb = image.convert("RGBA" if _has_alpha(image) else "RGB")
     # Downscale very large images for fast median-cut quantisation.
     if max(rgb.size) > 512:
         rgb.thumbnail((512, 512), Image.Resampling.BILINEAR)
+    if rgb.mode == "RGBA":
+        # Fully transparent pixels are not part of the picture, whatever colour they store.
+        data = rgb.tobytes()
+        visible = b"".join(data[i:i + 3] for i in range(0, len(data), 4) if data[i + 3])
+        if not visible:
+            raise ValueError("the image is fully transparent, so it has no colours to extract")
+        rgb = Image.frombytes("RGB", (len(visible) // 3, 1), visible)
     quant = rgb.quantize(colors=n_colors, method=Image.Quantize.MEDIANCUT)
     pal = quant.getpalette() or []
     counts = sorted(quant.getcolors(maxcolors=256) or [], reverse=True)
@@ -642,20 +774,62 @@ def analyze_palette(image, s, output_dir):
                                                          "colors": [c["hex"] for c in swatches]}}
 
 
+def _split_paths(value):
+    """Prefer the shortest existing name that leaves a valid list, including empty slots."""
+    pieces = value.split(",")
+    count = len(pieces)
+
+    def name(start, end):
+        return ",".join(pieces[start:end]).strip()
+
+    def file_end(start, ends):
+        for end in ends:
+            path = name(start, end)
+            if not path or os.path.isfile(path):
+                return end
+
+    # Build valid suffixes backwards. Try the nearest boundary first, as in the original list.
+    whole = {count: count}
+    for start in reversed(range(count)):
+        end = file_end(start, reversed(whole))
+        if end:
+            whole[start] = end
+
+    paths, start = [], 0
+    while start < count:
+        end = whole.get(start) or file_end(start, range(start + 1, count + 1))
+        if not end:
+            # Report the first missing name, without splitting an existing folder at a dot.
+            limit = next(e for e in reversed(whole) if e > start)
+            folder = os.path.dirname(name(start, limit))
+            first = start + (folder.count(",") if folder and os.path.isdir(folder) else 0)
+            end = next((e for e in range(first + 1, limit)
+                        if os.path.splitext(pieces[e - 1].strip())[1][1:].isalnum()), limit)
+            paths.append(name(start, end))
+            break
+        if path := name(start, end):
+            paths.append(path)
+        start = end
+    return paths
+
+
 def composite_grid(image, s):
     cols = max(1, int(s.get("columns", 2)))
     rows = max(1, int(s.get("rows", 2)))
     gap = max(0, int(s.get("gap", 8)))
     tile_w = max(32, int(s.get("tile_width", 240)))
     bg = _parse_color(s.get("background", "#ffffff"))
-    extras = [p.strip() for p in str(s.get("extra_images") or "").split(",") if p.strip()]
-    sources = [image] + [_open({"path": p}) for p in extras]
+    extras = _split_paths(str(s.get("extra_images") or ""))
+    sources = [image] + [_to_8bit(ImageOps.exif_transpose(_open({"path": p}))) for p in extras]
     ratio = image.height / max(1, image.width)
     tile_h = max(16, round(tile_w * ratio))
     canvas_w = cols * tile_w + max(0, cols - 1) * gap
     canvas_h = rows * tile_h + max(0, rows - 1) * gap
     use_alpha = bg[3] < 255 or any(_has_alpha(im) for im in sources)
     canvas = Image.new("RGBA" if use_alpha else "RGB", (canvas_w, canvas_h), bg if use_alpha else bg[:3])
+    profiles = {_rgb_profile(im) for im in sources}
+    if len(profiles) == 1 and None not in profiles:
+        canvas.info["icc_profile"] = profiles.pop()
     total = cols * rows
     for idx in range(total):
         src = sources[idx % len(sources)]
@@ -688,9 +862,10 @@ def geometry_slice(image, s, output_dir):
                 x1 = round((c_i + 1) * w / cols)
                 tile = image.crop((x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)))
                 buf = io.BytesIO()
-                if fmt == "jpeg" and tile.mode not in ("RGB", "L"):
-                    tile = tile.convert("RGB")
-                tile.save(buf, fmt.upper())
+                options = _profile_options(tile, fmt)
+                if fmt == "jpeg":
+                    tile = _for_jpeg(tile)
+                tile.save(buf, fmt.upper(), **options)
                 name = f"tile_r{r_i + 1}_c{c_i + 1}.{ext}"
                 info = zipfile.ZipInfo(name, date_time=(2020, 1, 1, 0, 0, 0))
                 zf.writestr(info, buf.getvalue())
@@ -703,15 +878,7 @@ def geometry_slice(image, s, output_dir):
 
 
 def web_icon_set(image, s, output_dir):
-    ImageOps.exif_transpose(image, in_place=True)
-    if image.mode.startswith("I;16"):
-        samples = image.convert("I")
-        transparent = samples.info.pop("transparency", None)
-        image = samples.point(lambda value: (value + 128) / 257).convert("L")
-        if transparent is not None:
-            alpha = [255] * 65536
-            alpha[transparent] = 0
-            image.putalpha(samples.point(alpha, "L"))
+    image = _to_8bit(image)
     if _has_alpha(image) and image.mode not in ("LA", "RGBA"):
         image = image.convert("LA" if image.mode in ("1", "L") else "RGBA")
     logo = _optimize_color_mode_losslessly(image).convert("RGBA")
@@ -753,7 +920,7 @@ def animated_extract_frames(inp_path, s, output_dir):
         limit = min(total, max_frames) if max_frames > 0 else total
         for idx in range(limit):
             im.seek(idx)
-            frame = im.convert("RGBA")
+            frame = _to_8bit(ImageOps.exif_transpose(im)).convert("RGBA")
             duration = int(im.info.get("duration", 100))
             buf = io.BytesIO()
             frame.save(buf, fmt.upper())
@@ -778,7 +945,7 @@ def composite_overlay(image, s):
     base = image.convert("RGBA")
     if ov_path:
         with Image.open(ov_path) as ov_im:
-            ov = ov_im.convert("RGBA")
+            ov = _to_8bit(ImageOps.exif_transpose(ov_im)).convert("RGBA")
     else:
         ov = base.copy()
     target_w = max(1, int(round(base.width * scale_frac)))
@@ -802,7 +969,7 @@ def composite_blend(image, s):
     base = image.convert("RGB")
     if top_path:
         with Image.open(top_path) as top_im:
-            layer = top_im.convert("RGBA").resize(base.size, Image.Resampling.LANCZOS)
+            layer = _to_8bit(ImageOps.exif_transpose(top_im)).convert("RGBA").resize(base.size, Image.Resampling.LANCZOS)
             top = layer.convert("RGB")
     else:
         top = base.copy()
@@ -840,7 +1007,7 @@ def composite_mask(image, s):
     rgba = image.convert("RGBA")
     if mask_path:
         with Image.open(mask_path) as m_im:
-            mask = m_im.convert("L").resize(rgba.size, Image.Resampling.LANCZOS)
+            mask = _to_8bit(ImageOps.exif_transpose(m_im)).convert("L").resize(rgba.size, Image.Resampling.LANCZOS)
     else:
         mask = Image.new("L", rgba.size, 0)
         pad_x = max(1, rgba.width // 10)
@@ -848,22 +1015,43 @@ def composite_mask(image, s):
         ImageDraw.Draw(mask).ellipse([pad_x, pad_y, rgba.width - pad_x, rgba.height - pad_y], fill=255)
     if invert_mask:
         mask = ImageOps.invert(mask)
-    rgba.putalpha(mask)
+    rgba.putalpha(ImageChops.multiply(rgba.getchannel("A"), mask))  # what was transparent stays transparent
     return rgba
+
+
+def _natural_name_key(name):
+    parts = re.split(r"([0-9]+)", name)  # every second part is a number
+    return ([int(part) if i % 2 else part for i, part in enumerate(parts)], name)
 
 
 def _load_frames_from_zip(zip_path):
     frames = []
     img_exts = (".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".tif", ".tiff")
     with zipfile.ZipFile(zip_path, "r") as zf:
-        names = sorted(n for n in zf.namelist() if not n.endswith("/") and n.lower().endswith(img_exts))
+        names = sorted((n for n in zf.namelist() if not n.endswith("/") and n.lower().endswith(img_exts)),
+                       key=_natural_name_key)
         for name in names:
-            with Image.open(io.BytesIO(zf.read(name))) as im:
+            data = zf.read(name)
+            if data.startswith(b"\0\5\x16\7"):  # Finder data that macOS zips beside each picture, as "._1.png"
+                continue
+            with Image.open(io.BytesIO(data)) as im:
                 im.load()
-                frames.append((os.path.basename(name), im.convert("RGBA")))
+                frames.append((name, _to_8bit(ImageOps.exif_transpose(im)).convert("RGBA")))
     if not frames:
         raise ValueError("ZIP archive contains no image frames")
-    return frames
+    if len({os.path.basename(name) for name, _ in frames}) == len(frames):
+        return [(os.path.basename(name), im) for name, im in frames]
+    return frames  # walk/1.png and run/1.png: only the full path tells them apart
+
+
+def _gif_frame(frame):
+    # Reserve index zero even on opaque frames so disposal clears to transparency.
+    colors = frame.convert("RGB").quantize(colors=255)
+    indexed = colors.point(lambda i: i + 1)
+    indexed.putpalette([0, 0, 0] + colors.getpalette())
+    indexed.paste(0, mask=frame.getchannel("A").point(lambda a: 255 if a < 128 else 0))
+    indexed.info["transparency"] = 0
+    return indexed
 
 
 def animated_assemble(zip_path, s, output_dir):
@@ -873,16 +1061,30 @@ def animated_assemble(zip_path, s, output_dir):
     frames = [im for _, im in _load_frames_from_zip(zip_path)]
     w, h = frames[0].size
     norm = [f if f.size == (w, h) else f.resize((w, h), Image.Resampling.LANCZOS) for f in frames]
-    dur_ms = max(16, int(round(1000.0 / fps)))
+    # GIF counts time in 10 ms steps, and players slow a 10 ms frame down to 100 ms.
+    unit = 10 if fmt == "gif" else 1
+    requested = fps
+    fps = min(fps, 50.0) if fmt == "gif" else fps
+    # Round when each frame ends, not how long it lasts, so rounding never adds up.
+    ends = [round(i * 1000.0 / fps / unit) * unit for i in range(len(norm) + 1)]
+    durations = [end - start for start, end in zip(ends, ends[1:])]
     out = os.path.join(output_dir, f"animation.{fmt}")
     if fmt == "webp":
-        norm[0].save(out, format="WEBP", save_all=True, append_images=norm[1:], duration=dur_ms, loop=loop)
+        norm[0].save(out, format="WEBP", save_all=True, append_images=norm[1:], duration=durations, loop=loop)
     else:
-        pal_frames = [f.convert("P", palette=Image.Palette.ADAPTIVE) for f in norm]
-        pal_frames[0].save(out, format="GIF", save_all=True, append_images=pal_frames[1:],
-                           duration=dur_ms, loop=loop, optimize=True)
-    return {"path": out, "format": fmt,
-            "props": {"width": w, "height": h, "frames": len(norm), "fps": fps, "format": fmt}}
+        options = {"optimize": True}
+        if any(f.getchannel("A").getextrema()[0] < 255 for f in norm):
+            norm = [_gif_frame(f) for f in norm]
+            options = {"disposal": 2, "optimize": False}  # keep the reserved palette entry
+        else:
+            norm = [f.convert("P", palette=Image.Palette.ADAPTIVE) for f in norm]
+        norm[0].save(out, format="GIF", save_all=True, append_images=norm[1:],
+                     duration=durations, loop=loop, **options)
+    props = {"width": w, "height": h, "frames": len(norm), "fps": fps, "format": fmt}
+    if fps != requested:
+        props["requested_fps"] = requested
+        props["warnings"] = [f"GIF kept all frames at 50 fps. Use WebP for {requested:g} fps at the original duration."]
+    return {"path": out, "format": fmt, "props": props}
 
 
 def sprite_pack(zip_path, s, output_dir):
@@ -995,9 +1197,11 @@ def compress_web_budget(image_ref, s, output_dir):
     strict_lossless = bool(s.get("strict_lossless", False))
 
     with Image.open(file_path) as source:
+        if getattr(source, "n_frames", 1) > 1:
+            raise ValueError("WebP budget compression requires a single-frame image to avoid losing frames")
         img = ImageOps.exif_transpose(source)
     original_dimensions = img.size
-    img = _optimize_color_mode_losslessly(img)
+    img = _optimize_color_mode_losslessly(_to_8bit(img))
 
     # Stage 1: Strict mathematical lossless WebP (exact RGB)
     webp_bytes = _encode_webp_bytes(img, lossless=True, quality=100, method=6, exact=True)
@@ -1091,6 +1295,27 @@ IMAGE_TO_IMAGE = {
     "image.composite.watermark": watermark,
 }
 
+# These only move or resample pixels, or report on the file, so 16-bit input stays 16-bit.
+KEEPS_16_BIT = (
+    "image.geometry.scale",
+    "image.geometry.resize",
+    "image.geometry.rotate",
+    "image.geometry.crop",
+    "image.geometry.flip",
+    "image.geometry.trim",
+    "image.geometry.auto-orient",
+    "image.analyze.properties",
+)
+
+# Resampling and filtering need real pixel values, not palette indexes or single bits.
+NEEDS_PIXELS = (
+    "image.geometry.scale",
+    "image.geometry.resize",
+    "image.geometry.rotate",
+    "image.filter.blur",
+    "image.filter.sharpen",
+)
+
 SPECIAL = (
     "image.compress.web-budget",
     "image.format.convert",
@@ -1132,10 +1357,26 @@ def invoke(params):
 
     if capability not in IMAGE_TO_IMAGE and capability not in SPECIAL:
         raise LookupError(capability)
-    image = _open(params["inputs"]["image"])
+    image = _open(params["inputs"]["image"], require_single_frame=capability == "image.format.convert")
+    source_format = (image.format or "").lower()
+    # The outputs carry no orientation tag, so turn the pixels the way viewers show them.
+    image = ImageOps.exif_transpose(image)
+    keeps_depth = capability in KEEPS_16_BIT or (
+        capability == "image.format.convert" and settings["format"] in ("png", "tiff")) or (
+        capability == "image.geometry.slice" and settings.get("format", "png") == "png")
+    if not keeps_depth:
+        image = _to_8bit(image)
+    if (image.mode in ("P", "PA", "1") and capability in NEEDS_PIXELS) or (image.mode == "CMYK" and (
+            capability in IMAGE_TO_IMAGE and capability != "image.color.convert-profile"
+            or capability == "image.geometry.slice" and settings.get("format", "png") != "jpeg"
+            or capability == "image.format.convert" and settings["format"] in ("png", "webp"))):
+        image = _to_rgb(image)
 
     if capability in IMAGE_TO_IMAGE:
         result = IMAGE_TO_IMAGE[capability](image, settings)
+        # A new canvas starts without the profile. A grid mixes images, so it decides for itself.
+        if _rgb_profile(image) and result.mode in ("RGB", "RGBA") and capability != "image.composite.grid":
+            result.info.setdefault("icc_profile", _rgb_profile(image))
         fmt = "tiff" if result.mode == "LAB" else "png"
         return {"outputs": {"image": _save(result, output_dir, fmt)}}
 
@@ -1149,7 +1390,7 @@ def invoke(params):
         return {"outputs": {"archive": web_icon_set(image, settings, output_dir)}}
 
     if capability == "image.analyze.properties":
-        props = _props(image, (image.format or "").lower())
+        props = _props(image, source_format)
         props["source_format"] = props.pop("format")
         path = os.path.join(output_dir, "properties.json")
         with open(path, "w", encoding="utf-8") as f:

@@ -1,11 +1,12 @@
 """Colour provider: speaks provider-protocol@1 for 3D LUT creation, conversion, and image LUT grading."""
+import io
 import json
 import os
 import sys
 
 import colour
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageCms, ImageOps
 
 PROVIDER = "colour-science"
 
@@ -48,7 +49,7 @@ def _build_preset_lut(preset, size=17, strength=1.0):
 
 
 def lut_create(inp, s, out_dir):
-    with open(inp, encoding="utf-8") as f:
+    with open(inp, encoding="utf-8-sig") as f:
         overrides = json.load(f)
     if not isinstance(overrides, dict):
         raise ValueError("LUT spec must be a JSON object")
@@ -72,13 +73,26 @@ def lut_convert(inp, s, out_dir):
     target_size = int(s.get("size", 0))
     lut = colour.read_LUT(inp)
     if target_size >= 2 and isinstance(lut, colour.LUT3D) and lut.size != target_size:
-        grid = colour.LUT3D.linear_table(target_size)
-        lut = colour.LUT3D(table=lut.apply(grid), name=lut.name)
+        grid = colour.LUT3D.linear_table(target_size, lut.domain)
+        lut = colour.LUT3D(table=lut.apply(grid), name=lut.name, domain=lut.domain)
+    is_3d = isinstance(lut, colour.LUT3D)
+    if (fmt == "spi3d" and not is_3d) or (fmt == "spi1d" and is_3d):
+        raise ValueError(f"{fmt} cannot hold a {'3D' if is_3d else '1D'} LUT: choose cube or csp")
     out = os.path.join(out_dir, f"converted.{fmt}")
     colour.write_LUT(lut, out)
     size = int(getattr(lut, "size", 0))
     return {"lut": {"path": out, "format": fmt,
                     "props": {"format": fmt, "size": size, "bytes": os.path.getsize(out)}}}
+
+
+def _to_srgb(im):
+    """LUTs expect sRGB values, and the result is saved without a profile, so convert a photo that has one."""
+    icc = im.info.get("icc_profile")
+    kind = "CMYK" if im.mode == "CMYK" else "L" if im.mode in ("1", "L", "LA") else "RGB"
+    if not icc or icc[16:20] != {"CMYK": b"CMYK", "L": b"GRAY", "RGB": b"RGB "}[kind]:
+        return im.convert("RGB")
+    profile = ImageCms.ImageCmsProfile(io.BytesIO(icc))
+    return ImageCms.profileToProfile(im.convert(kind), profile, ImageCms.createProfile("sRGB"), outputMode="RGB")
 
 
 def apply_lut(inp, s, out_dir):
@@ -88,9 +102,12 @@ def apply_lut(inp, s, out_dir):
     lut = colour.read_LUT(lut_path) if lut_path else _build_preset_lut(preset, size=17, strength=1.0)
     with Image.open(inp) as im:
         im.load()
+        ImageOps.exif_transpose(im, in_place=True)
+        if im.mode.startswith("I;16"):  # Pillow's convert() clips 16-bit grays to white
+            im = im.convert("I").point(lambda value: (value + 128) / 257).convert("L")
         has_alpha = im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info)
         rgba = im.convert("RGBA") if has_alpha else None
-        rgb_img = rgba.convert("RGB") if has_alpha else im.convert("RGB")
+        rgb_img = _to_srgb(im)
         arr = np.asarray(rgb_img, dtype=np.float64) / 255.0
         graded = np.clip(lut.apply(arr), 0.0, 1.0)
         mixed = np.clip((1.0 - strength) * arr + strength * graded, 0.0, 1.0)

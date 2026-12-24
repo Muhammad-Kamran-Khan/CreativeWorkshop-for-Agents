@@ -4,8 +4,10 @@ import os
 import sys
 import tempfile
 import unittest
+import zipfile
 
 import openpyxl
+import openpyxl.chart
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import adapter  # noqa: E402
@@ -51,6 +53,18 @@ class TestMarkitdownAdapter(unittest.TestCase):
             self.convert(self.xlsx, "csv", "Missing")
         self.assertIn("Private", adapter._extract_markdown(self.xlsx))
 
+    def test_reads_cells_outside_a_stale_sheet_size(self):
+        path = os.path.join(self.tmp.name, "stale.xlsx")
+        with zipfile.ZipFile(self.xlsx) as source, zipfile.ZipFile(path, "w") as target:
+            for name in source.namelist():
+                data = source.read(name)
+                if name.endswith("sheet1.xml"):
+                    data = data.replace(b'<dimension ref="A1:B3"', b'<dimension ref="A1"')
+                target.writestr(name, data)
+        _, rows = adapter._load_tabular(path)
+        self.assertEqual(rows, [["Name", "Cost"], ["Banner", 25], ["Icon", 5]])
+        self.assertIn("| Banner | 25 |", adapter._extract_markdown(path))
+
     def test_tabular_conversion_does_not_change_or_drop_cells(self):
         path = os.path.join(self.tmp.name, "table.csv")
         with open(path, "w", encoding="utf-8") as f:
@@ -63,6 +77,13 @@ class TestMarkitdownAdapter(unittest.TestCase):
             f.write("a,b\n1,2,3\n")
         with self.assertRaisesRegex(ValueError, "column"):
             self.convert(path, "json")
+
+    def test_header_only_table_exports_no_json_rows(self):
+        path = os.path.join(self.tmp.name, "header.csv")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write("a,b\n")
+        with open(self.convert(path, "json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["rows"], [])
 
     def test_xlsx_rejects_oversized_cells_without_truncating_literals(self):
         path = os.path.join(self.tmp.name, "long.csv")
@@ -119,6 +140,33 @@ class TestMarkitdownAdapter(unittest.TestCase):
         with open(r_json["outputs"]["document"]["path"], encoding="utf-8") as f:
             parsed = json.load(f)
         self.assertEqual(len(parsed["rows"]), 2)
+
+    def test_skips_chart_sheets(self):
+        path = os.path.join(self.tmp.name, "chart.xlsx")
+        wb = openpyxl.load_workbook(self.xlsx)
+        chart = openpyxl.chart.BarChart()
+        chart.add_data(openpyxl.chart.Reference(wb["Items"], min_col=2, min_row=2, max_row=3))
+        wb.create_chartsheet("Chart", 0).add_chart(chart)
+        wb.save(path)
+        self.assertIn("Banner", adapter._extract_markdown(path))
+        with open(self.convert(path, "csv"), encoding="utf-8") as f:
+            self.assertIn("Banner", f.read())
+        with self.assertRaisesRegex(ValueError, "chart sheet"):
+            self.convert(path, "csv", "Chart")
+
+    def test_names_the_encoding_of_a_csv_that_is_not_utf8(self):
+        path = os.path.join(self.tmp.name, "latin.csv")
+        with open(path, "wb") as f:
+            f.write("name\nJos\u00e9\n".encode("cp1252"))
+        with self.assertRaisesRegex(ValueError, "not UTF-8"):
+            self.convert(path, "json")
+
+    def test_reads_utf16_html_without_a_byte_order_mark(self):
+        path = os.path.join(self.tmp.name, "wide.html")
+        with open(path, "wb") as f:
+            f.write("<html><body><h1>Hello</h1></body></html>".encode("utf-16-le"))
+        with open(self.convert(path, "md"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), "# Hello\n")
 
 
 if __name__ == "__main__":

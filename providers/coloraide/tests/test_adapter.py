@@ -54,6 +54,14 @@ class Adapter(unittest.TestCase):
 
     # ------------------------------------------------------------ protocol
 
+    def test_css_follows_the_gamut_mapping(self):
+        path = self.write("color.json", {"color": "oklch(70% 0.4 150)"})
+        for mapping, green in (("clip", "213.86"), ("oklch-chroma", "193.")):
+            with self.subTest(mapping=mapping):
+                out = self.output("color.convert.values@1", {"space": "srgb", "mapping": mapping},
+                                  path, "color", "converted")
+                self.assertIn(f"rgb(0 {green}", self.read(out)["css"])
+
     def test_describe_lists_bindings(self):
         result = self.call({"method": "describe"})[0]["result"]
         self.assertEqual(result["provider"], "coloraide")
@@ -148,6 +156,13 @@ class Adapter(unittest.TestCase):
         self.assertTrue(all(report["passes"].values()))
         self.assertEqual(ref["props"]["ratio"], report["ratio"])
         self.assertTrue(ref["props"]["aa_normal"])
+
+    def test_json_with_a_byte_order_mark_is_read(self):
+        path = os.path.join(self.dir, "marked.json")
+        with open(path, "w", encoding="utf-8-sig") as f:
+            json.dump({"foreground": "#000000", "background": "#ffffff"}, f)
+        ref = self.output("color.accessibility.contrast@1", {}, path, "colors", "report")
+        self.assertEqual(self.read(ref)["ratio"], 21)
 
     def test_contrast_flags_failed_thresholds(self):
         path = self.write("pair.json", {"foreground": "#767676", "background": "#ffffff"})

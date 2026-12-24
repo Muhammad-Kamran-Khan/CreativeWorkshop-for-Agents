@@ -7,7 +7,7 @@ import sys
 import tempfile
 import unittest
 
-from PIL import Image
+from PIL import ExifTags, Image, ImageCms, ImageDraw, ImageOps
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 ADAPTER = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "adapter.py")
@@ -51,6 +51,93 @@ class ScikitImageTests(unittest.TestCase):
         pw = self.invoke("image.geometry.perspective@1", {"corners": "", "width": 120, "height": 80})["result"]["outputs"]["image"]
         self.assertEqual((pw["props"]["width"], pw["props"]["height"]), (120, 80))
 
+    def test_tagged_photos_are_read_upright(self):
+        stored = Image.new("RGBA", (48, 32), (200, 40, 40, 255))
+        ImageDraw.Draw(stored).rectangle((0, 0, 20, 9), fill=(20, 60, 220, 128))
+        requests = []
+        for orientation in range(1, 9):
+            tagged, upright = (os.path.join(self.tmp, f"{name}{orientation}.png") for name in ("tagged", "upright"))
+            exif = Image.Exif()
+            exif[ExifTags.Base.Orientation] = orientation
+            stored.save(tagged, exif=exif)
+            with Image.open(tagged) as im:
+                ImageOps.exif_transpose(im).save(upright)
+            requests.append(("image.analyze.compare@1", {"reference": upright}))
+        requests += [(f"image.{name}@1", {}) for name in ("filter.denoise", "filter.edge-detect", "geometry.perspective")]
+        responses = self.call(*({"method": "invoke", "params": {
+            "capability": cap, "settings": settings, "output_dir": tempfile.mkdtemp(dir=self.tmp),
+            "inputs": {"image": {"path": os.path.join(self.tmp, f"tagged{min(i, 8)}.png"), "format": "png"}},
+        }} for i, (cap, settings) in enumerate(requests, start=1)))
+        for orientation, response in enumerate(responses[:8], start=1):
+            with self.subTest(orientation=orientation):
+                self.assertTrue(response["result"]["outputs"]["report"]["props"]["identical"])
+        for (cap, _), response in zip(requests[8:], responses[8:]):
+            with self.subTest(cap=cap):
+                props = response["result"]["outputs"]["image"]["props"]
+                self.assertEqual((props["width"], props["height"]), (32, 48))
+
+    def test_filters_keep_the_colour_profile(self):
+        rgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        cmyk = rgb[:16] + b"CMYK" + rgb[20:]
+        for mode, icc, expected in (("RGB", rgb, rgb), ("RGBA", rgb, rgb), ("CMYK", cmyk, None), ("RGB", None, None)):
+            path = os.path.join(self.tmp, "photo.tiff")
+            Image.new(mode, (32, 32), (200, 40, 40, 128)[:len(mode)]).save(path, icc_profile=icc)
+            for capability in ("image.filter.denoise@1", "image.geometry.perspective@1"):
+                with self.subTest(mode=mode, tagged=bool(icc), capability=capability):
+                    out = self.invoke(capability, path=path)["result"]["outputs"]["image"]["path"]
+                    with Image.open(out) as im:
+                        self.assertEqual(im.info.get("icc_profile"), expected)
+
+    def test_cmyk_jpeg_is_not_read_as_transparent(self):
+        path = os.path.join(self.tmp, "cmyk.jpg")
+        Image.new("RGB", (32, 32), (200, 40, 40)).convert("CMYK").save(path)
+        out = self.invoke("image.filter.denoise@1", path=path)["result"]["outputs"]["image"]["path"]
+        with Image.open(out) as im:
+            self.assertEqual(im.mode, "RGB")
+            red, green, blue = im.getpixel((16, 16))
+        self.assertGreater(red, 150)
+        self.assertLess(max(green, blue), 90)
+
+    def test_compare_sees_the_shape_of_transparent_logos(self):
+        def logo(name, shape, hidden=0):
+            image = Image.new("RGBA", (32, 32), (hidden, hidden, hidden, 0))
+            getattr(ImageDraw.Draw(image), shape)((4, 4, 27, 27), fill=(0, 0, 0, 255))
+            path = os.path.join(self.tmp, f"{name}.png")
+            image.save(path)
+            return path
+
+        def identical(a, b):
+            out = self.invoke("image.analyze.compare@1", {"reference": b}, a)
+            return out["result"]["outputs"]["report"]["props"]["identical"]
+
+        square = logo("square", "rectangle")
+        self.assertFalse(identical(square, logo("circle", "ellipse")))
+        self.assertTrue(identical(square, logo("hidden", "rectangle", hidden=255)))
+
+        def palette(name, shape):
+            image = Image.new("P", (32, 32))
+            image.putpalette([0] * 6)
+            getattr(ImageDraw.Draw(image), shape)((4, 4, 27, 27), fill=1)
+            path = os.path.join(self.tmp, f"{name}.png")
+            image.save(path, transparency=0)
+            return path
+
+        self.assertFalse(identical(palette("p-square", "rectangle"), palette("p-circle", "ellipse")))
+
+    def test_compare_preserves_png_transparent_colors(self):
+        plain = os.path.join(self.tmp, "plain.png")
+        clear = os.path.join(self.tmp, "clear.png")
+        cases = [("RGB", 8, (3, 5, 7), (3, 5, 7)), ("1", 1, 255, 1),
+                 ("L", 2, 85, 1), ("L", 4, 17, 1), ("L", 8, 1, 1),
+                 ("I;16", 16, 32768, 32768)]
+        for mode, bits, color, key in cases:
+            with self.subTest(mode=mode, bits=bits):
+                image = Image.new(mode, (16, 16), color)
+                image.save(plain, bits=bits)
+                image.save(clear, bits=bits, transparency=key)
+                out = self.invoke("image.analyze.compare@1", {"reference": clear}, plain)
+                self.assertFalse(out["result"]["outputs"]["report"]["props"]["identical"])
+
     def test_flat_image_reports_finite_blur_score(self):
         path = os.path.join(self.tmp, "flat.png")
         Image.new("RGB", (32, 32)).save(path)
@@ -64,6 +151,14 @@ class ScikitImageTests(unittest.TestCase):
         out = self.invoke("image.geometry.perspective@1", {"width": 10}, path)["result"]["outputs"]["image"]
         with Image.open(out["path"]) as image:
             self.assertEqual(image.getpixel((4, 4)), (200, 200, 200, 128))
+
+    def test_compare_handles_one_and_two_pixel_images(self):
+        path = os.path.join(self.tmp, "tiny.png")
+        for size in ((1, 1), (2, 2), (20, 2)):
+            with self.subTest(size=size):
+                Image.new("RGB", size, "red").save(path)
+                props = self.invoke("image.analyze.compare@1", path=path)["result"]["outputs"]["report"]["props"]
+                self.assertEqual((props["ssim"], props["identical"]), (1.0, True))
 
 
 if __name__ == "__main__":

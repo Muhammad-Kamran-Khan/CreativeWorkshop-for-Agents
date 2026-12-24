@@ -1,9 +1,10 @@
 recipe: image.social.retro-avatar
 version: 1.0.0
-summary: A 512-pixel vintage-print profile picture, saved as WebP.
+summary: A square 512-pixel vintage-print profile picture, cut around the centre and saved as WebP.
 input: Image
 output: Image
 steps:
+  - geometry.crop:   { aspect: 1, gravity: center }
   - geometry.resize: { width: 512 }
   - effect.vintage-print                  # a level-2 recipe, used exactly like an atom
   - format.convert:  { format: webp, quality: 85 }

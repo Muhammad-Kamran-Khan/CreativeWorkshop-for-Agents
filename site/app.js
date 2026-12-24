@@ -52,16 +52,25 @@
     const file = conversion ? "photo." + conversion[1] : EXAMPLE_FILES[id] || FILES[item.input];
     const format = conversion && ({ jpg: "jpeg", tif: "tiff" }[conversion[2]] || conversion[2]);
     const settings = format ? " --format " + format : "";
+    const extra = Object.entries(item.extraInputs || {}).map(([name, kind]) => [name, FILES[kind]]);
+    const runnable = file && extra.every(([, source]) => source);
+    const filenames = [file, ...extra.map(([, source]) => source)].map(source => '<code>' + esc(source) + '</code>');
+    const extraFlags = extra.map(([name, source]) => " --" + name.replaceAll("_", "-") + " " + source).join("");
     const password = id === "document.pdf.encrypt" || id === "document.pdf.decrypt";
-    const command = password || !file ? "describe " + id : "run " + id + " " + file + settings;
+    const command = password || !runnable ? "describe " + id : "run " + id + " " + file + extraFlags + settings;
     const note = password
       ? "Review the settings, then use <code>run</code> with your PDF and your own passwords. The defaults are public."
-      : !file ? "Check the input type and settings before running this utility."
-      : 'Replace <code>' + esc(file) + '</code> with your file. <a href="reference.html#' + esc(id) + '">View settings</a>';
+      : !runnable ? "Check the input type and settings before running this utility."
+      : 'Replace ' + filenames.join(" and ") + (extra.length ? ' with your files.' : ' with your file.') +
+        ' <a href="reference.html#' + esc(id) + '">View settings</a>';
     if (mode === "ai") {
       return {
         code: 'Use CreativeWorkshop (' + REPO + ') to run ' + id + ' on my file' +
-          (settings ? ' with' + settings : '') + '. Check the settings with cw describe ' +
+          (settings ? ' with' + settings : '') + '.' +
+          extra.map(([name, source]) => source
+            ? ' Use my file in place of ' + source + ' as the ' + name + ' input.'
+            : ' Ask me for the ' + name + ' input.').join("") +
+          ' Check the settings with cw describe ' +
           id + ' and show me the plan before running it. Save the result as a new file.' +
           (password ? ' Stop before entering credentials. The default passwords are public.' : ''),
         note: 'Paste this into Claude, Cursor, ChatGPT, or any AI assistant. <a href="' + REPO + '/blob/main/interfaces/interface-mcp/README.md">MCP setup</a>',
@@ -239,18 +248,22 @@
   }
 
   async function copy(button) {
-    const text = button.previousElementSibling.textContent;
+    const target = button.previousElementSibling;
+    if (!target || button.ariaDisabled === "true") return;
     const label = button.textContent;
-    button.disabled = true;
+    // A native disabled button loses keyboard focus during the clipboard write.
+    button.ariaDisabled = "true";
     try {
-      await navigator.clipboard.writeText(text);
+      await navigator.clipboard.writeText(target.textContent);
       button.textContent = "Copied";
     } catch {
-      const selection = getSelection();
-      selection.selectAllChildren(button.previousElementSibling);
+      if (target.isConnected) getSelection()?.selectAllChildren(target);
       button.textContent = "Copy manually";
     }
-    setTimeout(() => { button.textContent = label; button.disabled = false; }, 1800);
+    setTimeout(() => {
+      button.textContent = label;
+      button.removeAttribute("aria-disabled");
+    }, 1800);
   }
 
   function setup(data) {

@@ -48,17 +48,17 @@ TOOLS = [
          "in_type": {"type": "string", "description": "Media type that goes in, e.g. Image."},
          "out_type": {"type": "string", "description": "Media type that comes out, e.g. Vector."},
          "limit": {"type": "integer", "minimum": 1, "maximum": 500, "default": 50}}),
-     "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
     {"name": "describe", "title": "Describe a utility",
      "description": "What a block does, its inputs and outputs, every setting with its limits and default, "
                     "what a recipe is made of, and whether it can run today.",
      "inputSchema": _obj({"block": {"type": "string", "description": "Block id, e.g. image.filter.blur."},
                           "explain": _EXPLAIN}, ["block"]),
-     "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
     {"name": "plan", "title": "Plan a run",
      "description": "Dry run: what would happen, step by step, and which steps are already cached. Nothing is executed.",
      "inputSchema": _obj({"target": _TARGET, "files": _FILES, "settings": _SETTINGS, "explain": _EXPLAIN}, ["target", "files"]),
-     "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
     {"name": "run", "title": "Run a utility or recipe",
      "description": "Run a block or a recipe file on one or more files. Results are written to output_dir "
                     "(inside the workspace) and their paths are returned. Repeated runs create numbered files.",
@@ -71,7 +71,7 @@ TOOLS = [
     {"name": "inspect", "title": "Inspect a file",
      "description": "A file's properties (size, format and so on) without opening it.",
      "inputSchema": _obj({"file": {"type": "string", "description": "Path of the file."}}, ["file"]),
-     "annotations": {"readOnlyHint": True, "idempotentHint": True, "openWorldHint": False}},
+     "annotations": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}},
 ]
 
 
@@ -84,7 +84,7 @@ class ToolError(Exception):
 class MCP:
     def __init__(self, pipeline, registry, runtime, workspace=None):
         self.pipeline, self.registry, self.runtime = pipeline, registry, runtime
-        self.workspace = os.path.realpath(workspace or os.environ.get("CW_WORKSPACE") or os.getcwd())
+        self.workspace = os.path.realpath(os.path.expanduser(workspace or os.environ.get("CW_WORKSPACE") or os.getcwd()))
         self.handlers = {"search": self.search, "describe": self.describe, "plan": self.plan,
                          "run": self.run, "inspect": self.inspect}
 
@@ -94,7 +94,7 @@ class MCP:
         """Serve MCP on stdin/stdout until stdin closes."""
         for stream in (sys.stdin, sys.stdout, sys.stderr):
             if hasattr(stream, "reconfigure"):
-                stream.reconfigure(encoding="utf-8")
+                stream.reconfigure(encoding="utf-8", errors="backslashreplace")  # lone surrogates stay JSON escapes
         out = sys.stdout
         sys.stdout = sys.stderr        # stray prints from any machine must never corrupt the protocol
         for line in sys.stdin:
@@ -175,7 +175,7 @@ class MCP:
     # ------------------------------------------------------------ the five verbs
 
     def search(self, query="", in_type=None, out_type=None, limit=50):
-        found = self.registry.search(query, in_type, out_type)
+        found = self.registry.search(query, self._type(in_type), self._type(out_type))
         return {"count": len(found), "blocks": [self._summary(b) for b in found[:limit]],
                 "truncated": len(found) > limit}
 
@@ -252,6 +252,17 @@ class MCP:
         return {"id": b["id"], "level": b["level"], "input": _primary(b["inputs"]), "output": _primary(b["outputs"]),
                 "summary": b["summary"], "ready": bool(b["implementations"])}
 
+    def _type(self, name):
+        """A media type as the registry spells it; agents often send "image" for Image."""
+        if not name or self.registry.media_type(name):
+            return name
+        known = {_primary(b[side]) for b in self.registry.blocks() for side in ("inputs", "outputs")}
+        for kind in known:
+            if kind.lower() == name.lower():
+                return kind
+        raise ToolError("argument.invalid", f"there is no media type called {name}",
+                        "use one of: " + ", ".join(sorted(known)))
+
     def _resolve(self, path):
         return os.path.normpath(os.path.join(self.workspace, os.path.expanduser(path)))
 
@@ -280,7 +291,10 @@ class MCP:
     def _write(self, ref, source, target, out_dir):
         stem = os.path.splitext(os.path.basename(source))[0]
         target = os.path.basename(target)
-        name = os.path.splitext(target)[0] if target.endswith((".yaml", ".yml")) else target.rsplit(".", 1)[-1]
+        if target.endswith((".yaml", ".yml")):
+            name = os.path.splitext(target)[0]
+        else:
+            name = target.rsplit(".", 1)[-1].split("@", 1)[0]
         ext = "jpg" if ref["format"] == "jpeg" else ref["format"]
         os.makedirs(out_dir, exist_ok=True)
         dest, n = os.path.join(out_dir, f"{stem}.{name}.{ext}"), 1

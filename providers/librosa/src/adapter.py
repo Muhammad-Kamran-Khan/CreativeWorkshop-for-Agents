@@ -32,8 +32,11 @@ def analyze_beats(inp, s, out_dir):
 
 def analyze_tempo(inp, s, out_dir):
     y, sr = librosa.load(inp, sr=None, mono=True)
-    tempos = librosa.feature.tempo(y=y, sr=sr)
-    bpm = float(np.asarray(tempos).reshape(-1)[0]) if np.asarray(tempos).size else 0.0
+    onset_envelope = librosa.onset.onset_strength(y=y, sr=sr)
+    # With no onsets librosa still returns its prior (about 120 BPM), so report 0 like beat tracking does.
+    bpm = 0.0
+    if onset_envelope.any():
+        bpm = float(librosa.feature.tempo(onset_envelope=onset_envelope, sr=sr)[0])
     report = {"bpm": round(bpm, 2), "duration_sec": round(float(len(y) / sr), 3), "sample_rate": int(sr)}
     out = os.path.join(out_dir, "tempo.json")
     with open(out, "w", encoding="utf-8") as f:
@@ -45,8 +48,10 @@ def analyze_pitch(inp, s, out_dir):
     fmin = float(s.get("min_hz", 65))
     fmax = float(s.get("max_hz", 2093))
     y, sr = librosa.load(inp, sr=None, mono=True)
-    f0, voiced_flag, _ = librosa.pyin(y, fmin=fmin, fmax=fmax, sr=sr)
-    times = librosa.times_like(f0, sr=sr)
+    # pyin needs one period of fmin to fit in a frame; 2048 is too short at 192 kHz.
+    frame_length = max(2048, 2 ** int(np.ceil(np.log2(sr / fmin + 2))))
+    f0, voiced_flag, _ = librosa.pyin(y, fmin=fmin, fmax=fmax, sr=sr, frame_length=frame_length)
+    times = librosa.times_like(f0, sr=sr, hop_length=frame_length // 4)
     voiced = [float(v) for v in f0 if np.isfinite(v)]
     median_hz = round(float(np.median(voiced)), 2) if voiced else None
     frames = [

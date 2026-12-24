@@ -6,7 +6,7 @@ import os
 import sys
 
 import openpyxl
-from markitdown import MarkItDown
+from markitdown import MarkItDown, StreamInfo
 
 _MD = None
 
@@ -34,13 +34,21 @@ def _sheet_markdown(name, rows):
     return f"## {name}\n\n{_rows_to_markdown(rows)}"
 
 
+def _sheet_rows(ws):
+    # The stored sheet size can be stale, and read-only mode would cut the data to it.
+    ws.reset_dimensions()
+    rows = list(ws.iter_rows(values_only=True))
+    width = max((len(r) for r in rows), default=0)
+    return [list(r) + [None] * (width - len(r)) for r in rows]
+
+
 def _xlsx_to_markdown(path):
     wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
     try:
         sections = []
-        for name in wb.sheetnames:
+        for name in [ws.title for ws in wb.worksheets]:  # chart sheets have no cells
             ws = wb[name]
-            sections.append(_sheet_markdown(name, ws.iter_rows(values_only=True)))
+            sections.append(_sheet_markdown(name, _sheet_rows(ws)))
         return "\n\n".join(sections).strip() + "\n"
     finally:
         wb.close()
@@ -51,14 +59,19 @@ def _load_tabular(path, sheet=""):
     if ext == "xlsx":
         wb = openpyxl.load_workbook(path, data_only=True, read_only=True)
         try:
-            target = sheet or wb.sheetnames[0]
+            target = sheet or wb.worksheets[0].title
+            if target in [chart.title for chart in wb.chartsheets]:
+                raise ValueError(f"{target!r} is a chart sheet and has no cells to convert")
             ws = wb[target]
-            return target, [list(r) for r in ws.iter_rows(values_only=True)]
+            return target, _sheet_rows(ws)
         finally:
             wb.close()
     if ext == "csv":
-        with open(path, encoding="utf-8-sig", newline="") as f:
-            return "Sheet1", list(csv.reader(f))
+        try:
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                return "Sheet1", list(csv.reader(f))
+        except UnicodeDecodeError:
+            raise ValueError("could not read the CSV because it is not UTF-8: save it as UTF-8 and try again")
     return None, None
 
 
@@ -72,7 +85,12 @@ def _extract_markdown(src):
     if ext == "csv":
         _, rows = _load_tabular(src)
         return _rows_to_markdown(rows) + "\n"
-    res = _converter().convert(src)
+    info = None
+    if ext in ("html", "htm"):
+        with open(src, "rb") as f:
+            if f.read(2) == b"<\x00":  # UTF-16 without a byte order mark is otherwise read byte by byte
+                info = StreamInfo(charset="utf-16-le")
+    res = _converter().convert(src, stream_info=info)
     return (res.text_content or "").strip() + "\n"
 
 
@@ -129,7 +147,7 @@ def invoke(params):
 
         if to == "json":
             out = os.path.join(out_dir, "converted.json")
-            if rows is not None and len(rows) >= 2:
+            if rows:
                 headers = [str(h) if h is not None else f"col_{i}" for i, h in enumerate(rows[0])]
                 if len(set(headers)) != len(headers) or any(len(r) > len(headers) for r in rows[1:]):
                     raise ValueError("JSON export requires a unique column name for every column")

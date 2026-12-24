@@ -13,6 +13,7 @@ Minimal-fetch provisioning (never clone full upstream history or unused files):
   - `files`:        single files the tool reads (model weights, fonts), SHA256-verified, placed in
                     `<env>/files`. Downloads are kept by checksum, so upgrading a tool reuses them.
 """
+import contextlib
 import glob
 import hashlib
 import json
@@ -129,6 +130,30 @@ def _extract_single_member(archive_path, extract_target, dest_path):
     shutil.copyfile(archive_path, dest_path)
 
 
+@contextlib.contextmanager
+def _locked(path):
+    """Hold an exclusive lock on `path`, so two processes never build one environment at once."""
+    with open(path, "a+b") as f:
+        if os.name != "nt":
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield           # closing the file releases the lock
+            return
+        import msvcrt
+        while True:
+            f.seek(0)
+            try:
+                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
+                break
+            except OSError:      # LK_LOCK gives up after ten seconds; keep waiting
+                pass
+        try:
+            yield
+        finally:
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+
+
 def _rmtree(path):
     """Cross-platform rmtree that clears Windows read-only attributes (e.g. .git/objects)."""
     def _on_err(func, p, _exc):
@@ -236,34 +261,42 @@ class VenvRuntime:
             stamp_payload += json.dumps(files, sort_keys=True).encode()
         stamp = hashlib.sha256(stamp_payload).hexdigest()
         stamp_file = os.path.join(env, ".cw-stamp")
-        if os.path.exists(stamp_file):
+
+        def ready():
+            if not os.path.exists(stamp_file):
+                return False
             with open(stamp_file, encoding="utf-8") as f:
-                if f.read() == stamp:
-                    return env
+                return f.read() == stamp
 
-        uv = shutil.which("uv")
-        if uv:
-            _run([uv, "venv", "--quiet", "--clear", "--python", python, env])
-            if _has_requirements(req_bytes):
-                _run([uv, "pip", "install", "--quiet", "--python", _python(env), "-r", req_path])
-        else:
-            _run([sys.executable, "-m", "venv", "--clear", env])
-            if _has_requirements(req_bytes):
-                _run([_python(env), "-m", "pip", "install", "--quiet", "-r", req_path])
+        if ready():
+            return env
 
-        if source:
-            source_dir = os.path.join(env, "source")
-            _fetch_sparse_source(source, source_dir)
-            _write_source_pth(env, source_dir, source.get("python_path"))
+        with _locked(env + ".lock"):
+            if ready():                 # another process built it while we waited
+                return env
+            uv = shutil.which("uv")
+            if uv:
+                _run([uv, "venv", "--quiet", "--clear", "--python", python, env])
+                if _has_requirements(req_bytes):
+                    _run([uv, "pip", "install", "--quiet", "--python", _python(env), "-r", req_path])
+            else:
+                _run([sys.executable, "-m", "venv", "--clear", env])
+                if _has_requirements(req_bytes):
+                    _run([_python(env), "-m", "pip", "install", "--quiet", "-r", req_path])
 
-        if binary_spec:
-            self._install_binary(binary_spec, os.path.join(env, "bin"))
+            if source:
+                source_dir = os.path.join(env, "source")
+                _fetch_sparse_source(source, source_dir)
+                _write_source_pth(env, source_dir, source.get("python_path"))
 
-        for spec in files:
-            self._install_file(spec, os.path.join(env, "files"))
+            if binary_spec:
+                self._install_binary(binary_spec, os.path.join(env, "bin"))
 
-        with open(stamp_file, "w", encoding="utf-8") as f:
-            f.write(stamp)
+            for spec in files:
+                self._install_file(spec, os.path.join(env, "files"))
+
+            with open(stamp_file, "w", encoding="utf-8") as f:
+                f.write(stamp)
         return env
 
     def _install_binary(self, spec, bin_dir):

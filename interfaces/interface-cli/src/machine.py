@@ -1,5 +1,7 @@
 """interface@1: the `cw` command line. Five verbs: search · describe · plan · run · inspect."""
 import difflib
+import errno
+import glob
 import json
 import os
 import shutil
@@ -48,8 +50,16 @@ class CLI:
             return self._fail({"code": "cli.unknown-verb", "message": f"unknown command {verb!r}",
                                "fix": "use one of: search, describe, plan, run, inspect, add"})
         try:
-            return handler(*_parse(args, self.registry)) or 0
+            code = handler(*_parse(args, self.registry)) or 0
+            sys.stdout.flush()
+            return code
         except Exception as exc:
+            # Windows reports a reader that left early as EINVAL rather than a broken pipe
+            if isinstance(exc, BrokenPipeError) or (os.name == "nt" and isinstance(exc, OSError)
+                                                    and exc.errno == errno.EINVAL and exc.filename is None):
+                # send what is still buffered nowhere, so exit stays quiet
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+                return 1
             if hasattr(exc, "error"):
                 return self._fail(exc.error)
             raise
@@ -57,7 +67,9 @@ class CLI:
     # ------------------------------------------------------------ verbs
 
     def cmd_search(self, words, options):
-        found = self.registry.search(" ".join(words), options.get("in"), options.get("out"))
+        in_type = self._type(options.get("in"))
+        out_type = self._type(options.get("out"))
+        found = self.registry.search(" ".join(words), in_type, out_type)
         if not found:
             print(f"{self.c['d']}no blocks match{self.c['r']}")
             return 1
@@ -67,6 +79,16 @@ class CLI:
             print(f"  {self.c['b']}{b['id']:<{width}}{self.c['r']}  {self.c['m']}L{b['level']}{self.c['r']}  "
                   f"{self.c['cy']}{io:<16}{self.c['r']}  {self.c['d']}{b['summary']}{self.c['r']}")
         print(f"\n{self.c['d']}{len(found)} blocks · cw describe <block> for details{self.c['r']}")
+
+    def _type(self, name):
+        """A media type as the registry spells it; callers often type 'image' for Image."""
+        if not name or self.registry.media_type(name):
+            return name
+        known = {_primary(b[side]) for b in self.registry.blocks() for side in ("inputs", "outputs")}
+        for kind in known:
+            if kind.lower() == name.lower():
+                return kind
+        return name
 
     def cmd_describe(self, words, options):
         if len(words) != 1:
@@ -162,8 +184,11 @@ class CLI:
         output = options.get("output")
         if output and self.registry.type_for_file(output) and not os.path.isdir(output):
             made = self.pipeline.plan(target, files, options.get("settings"), _constraints(options))["outputs"]
-            if len(made) > 1:
-                raise _error("output.needs-folder", f"{target} makes {len(made)} files: {', '.join(made)}",
+            count = len(made) * len(files)
+            if count > 1:
+                names = f": {', '.join(made)}" if len(made) > 1 else ""
+                per = f" from {len(files)} inputs" if len(files) > 1 else ""
+                raise _error("output.needs-folder", f"{target} makes {count} files{per}{names}",
                              f"give a folder: -o {os.path.splitext(output)[0]}/")
         results = self.pipeline.run(target, files, options.get("settings"), on_step, _constraints(options))
         try:
@@ -177,6 +202,9 @@ class CLI:
     def cmd_inspect(self, words, options):
         if len(words) != 1:
             return self._fail({"code": "cli.usage", "message": "inspect takes one file", "fix": "cw inspect photo.png"})
+        if not os.path.isfile(words[0]):
+            message = f"{words[0]} is a folder, not a file" if os.path.isdir(words[0]) else f"no file at {words[0]}"
+            return self._fail({"code": "input.not-found", "message": message, "fix": "check the path"})
         kind = self.registry.type_for_file(words[0])
         home = (self.registry.media_type(kind) or {}).get("home")
         block = self.registry.block(f"{home}.analyze.properties") if home else None
@@ -192,6 +220,8 @@ class CLI:
             print(f"  {key:<14} {value}")
 
     def cmd_add(self, words, options):
+        if not words:
+            return self._fail({"code": "cli.usage", "message": "say which tool to add", "fix": "cw add pillow"})
         providers = {i["machine"]: i for b in self.registry.blocks() for i in b["implementations"] if i["kind"] == "provider"}
         for name in words:
             if name not in providers:
@@ -206,7 +236,10 @@ class CLI:
     def _target(self, words):
         if not words:
             raise _error("cli.usage", "say what to run", "cw run <block|recipe.yaml> <files…>")
-        return words[0], words[1:]
+        files = words[1:]
+        if sys.platform == "win32":   # cmd and PowerShell pass *.png through unexpanded
+            files = [path for word in files for path in _expand(word)]
+        return words[0], files
 
     def _write_all(self, result, target, output, count):
         """One output keeps the recipe's name; several go to a folder, each named after its output."""
@@ -219,7 +252,7 @@ class CLI:
         stem = os.path.splitext(os.path.basename(source))[0]
         if output and count == 1 and not output.endswith((os.sep, "/")) and not os.path.isdir(output):
             target_path = _resolve_output_target(output)
-            parent = os.path.dirname(os.path.abspath(target_path))
+            parent = os.path.dirname(os.path.realpath(target_path))  # realpath, not abspath: resolve symlinked dirs before collapsing ..
             os.makedirs(parent, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=parent, prefix=".cw-tmp-") as staging:
                 tmp = os.path.join(staging, "data")
@@ -235,7 +268,10 @@ class CLI:
         if output:
             os.makedirs(folder, exist_ok=True)
         target = os.path.basename(target)
-        name = os.path.splitext(target)[0] if target.endswith((".yaml", ".yml")) else target.rsplit(".", 1)[-1]
+        if target.endswith((".yaml", ".yml")):
+            name = os.path.splitext(target)[0]
+        else:
+            name = target.rsplit(".", 1)[-1].split("@", 1)[0]
         ext = "jpg" if ref["format"] == "jpeg" else ref["format"]
         dest, n = os.path.join(folder, f"{stem}.{name}.{ext}"), 1
         while True:
@@ -284,6 +320,9 @@ def _parse(args, registry):
     words, options, settings, i = [], {}, {}, 0
     while i < len(args):
         arg = args[i]
+        if arg.startswith("--") and "=" in arg:
+            arg, value = arg.split("=", 1)
+            args = args[:i] + [arg, value] + args[i + 1:]
         if arg == "--explain":
             options["explain"], i = True, i + 1
         elif arg in ("-o", "--output"):
@@ -292,7 +331,7 @@ def _parse(args, registry):
                 raise _error("cli.usage", f"{arg} needs a path",
                              f"add a path after {arg}. Use ./ for a literal filename like ./--explain")
             options["output"], i = path, i + 2
-        elif arg.startswith("--") and i + 1 == len(args):
+        elif arg.startswith("--") and (i + 1 == len(args) or args[i + 1] in ("--explain", "-o", "--output", "--in", "--out")):
             raise _error("cli.usage", f"{arg} needs a value", f"add a value after {arg}")
         elif arg in ("--in", "--out"):
             options[arg[2:]], i = args[i + 1], i + 2
@@ -310,6 +349,12 @@ def _parse(args, registry):
                 raise _error("setting.invalid", f"invalid value for {name}", "check the setting with cw describe")
     options["settings"] = settings
     return words, options
+
+
+def _expand(word):
+    if "*" not in word and "?" not in word:
+        return [word]
+    return sorted(glob.glob(word.replace("[", "[[]"))) or [word]   # [ ] are literal in Windows names
 
 
 def _resolve_output_target(path):

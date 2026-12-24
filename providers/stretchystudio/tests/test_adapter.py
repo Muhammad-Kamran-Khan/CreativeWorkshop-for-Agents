@@ -93,6 +93,47 @@ class StretchyStudioTests(unittest.TestCase):
             self.assertLess(abs(tip["x"] - hand["x"]) + abs(tip["y"] - hand["y"]), 0.15 * H)
         self.assertTrue(any(b["limb"] == "tail" for b in doc["bones"]))
 
+    def test_layer_masks_and_opacity_are_applied(self):
+        from PIL import Image
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        psd = PSDImage.new("RGBA", (64, 64))
+        for i, name in enumerate(("foot L", "hips", "torso", "head", "guide")):
+            psd.append(PixelLayer.frompil(Image.new("RGBA", (8, 8), (255, 0, 0, 255)), psd, name, 48 - 10 * i, 8))
+        mask = Image.new("L", (8, 8), 0)
+        mask.paste(255, (0, 0, 4, 8))
+        psd[3].create_mask(mask, top=psd[3].top, left=psd[3].left)    # head: right half masked out
+        psd[2].opacity = 128                                          # torso
+        psd[4].opacity = 0                                            # guide
+        path = os.path.join(self.tmp, "masked.psd")
+        psd.save(path)
+        rig = self.invoke(path)["result"]["outputs"]["rig"]
+        with zipfile.ZipFile(rig["path"]) as z:
+            doc = json.loads(z.read("rig.json"))
+            alpha = {layer["name"]: Image.open(z.open(layer["file"])).getchannel("A") for layer in doc["layers"]}
+        self.assertNotIn("guide", alpha)
+        self.assertEqual(alpha["head"].getbbox(), (0, 0, 4, 8))
+        self.assertEqual(alpha["torso"].getextrema(), (128, 128))
+
+    def test_group_named_like_its_tag_stays_one_part(self):
+        from PIL import Image
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import Group, PixelLayer
+        psd = PSDImage.new("RGBA", (64, 64))
+        art = Image.new("RGBA", (8, 8), (255, 0, 0, 255))
+        for i, name in enumerate(("hips", "torso")):
+            psd.append(PixelLayer.frompil(art, psd, name, 40 - 10 * i, 8))
+        for i, name in enumerate(("neck", "face")):
+            group = Group.new(psd, name)
+            for piece in ("fill", "lines"):
+                group.append(PixelLayer.frompil(art, psd, f"{name} {piece}", 20 - 10 * i, 8))
+        path = os.path.join(self.tmp, "groups.psd")
+        psd.save(path)
+        rig = self.invoke(path)["result"]["outputs"]["rig"]
+        with zipfile.ZipFile(rig["path"]) as z:
+            doc = json.loads(z.read("rig.json"))
+        self.assertEqual(sorted(layer["name"] for layer in doc["layers"]), ["face", "hips", "neck", "torso"])
+
     def test_unnamed_layers_teach_the_fix(self):
         from PIL import Image
         from psd_tools import PSDImage
@@ -105,6 +146,23 @@ class StretchyStudioTests(unittest.TestCase):
         error = self.invoke(path)["error"]["data"]
         self.assertEqual(error["code"], "input.invalid")
         self.assertIn("hand L", error["message"])
+
+    def test_joints_between_large_pieces(self):
+        from PIL import Image
+        from psd_tools import PSDImage
+        from psd_tools.api.layers import PixelLayer
+        psd = PSDImage.new("RGBA", (1200, 2000))
+        for name, x, y, w, h in (("head", 800, 0, 200, 200), ("torso", 800, 200, 200, 600),
+                                 ("upper arm L", 100, 100, 600, 900), ("forearm L", 200, 980, 400, 500),
+                                 ("hand L", 300, 1470, 200, 200)):
+            psd.append(PixelLayer.frompil(Image.new("RGBA", (w, h), (255, 0, 0, 255)), psd, name, y, x))
+        path = os.path.join(self.tmp, "large.psd")
+        psd.save(path)
+        rig = self.invoke(path)["result"]["outputs"]["rig"]
+        with zipfile.ZipFile(rig["path"]) as z:
+            doc = json.loads(z.read("rig.json"))
+        elbow = next(b for b in doc["bones"] if b["name"] == "forearm_l")
+        self.assertAlmostEqual(elbow["y"], 990, delta=3)   # the pieces overlap from y 980 to 1000
 
 
 if __name__ == "__main__":

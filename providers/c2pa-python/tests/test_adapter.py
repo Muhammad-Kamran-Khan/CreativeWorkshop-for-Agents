@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import struct
 import sys
 import tempfile
@@ -47,6 +48,18 @@ class TestC2paAdapter(unittest.TestCase):
                 "output_dir": self.tmp.name,
             })
 
+    def test_opened_action_signs_with_the_source_as_parent(self):
+        signed = adapter.invoke({
+            "capability": "media.provenance.sign@1",
+            "inputs": {"file": {"path": self.png}},
+            "settings": {"action": "c2pa.opened"},
+            "output_dir": self.tmp.name,
+        })["outputs"]["file"]["path"]
+        with adapter.c2pa.Reader(signed) as reader:
+            raw = json.loads(reader.json())
+        parent = raw["manifests"][raw["active_manifest"]]["ingredients"][0]
+        self.assertEqual((parent["relationship"], parent["title"]), ("parentOf", "art.png"))
+
     def test_verify_unsigned_then_sign_and_verify(self):
         out_dir = os.path.join(self.tmp.name, "out")
         os.makedirs(out_dir)
@@ -80,6 +93,17 @@ class TestC2paAdapter(unittest.TestCase):
             rep1 = json.load(f)
         self.assertTrue(rep1["has_manifest"])
         self.assertEqual(rep1["title"], "Studio Render")
+
+    def test_sign_follows_the_content_not_the_extension(self):
+        mislabeled = os.path.join(self.tmp.name, "photo.jpg")
+        shutil.copyfile(self.png, mislabeled)
+        signed = adapter.invoke({
+            "capability": "media.provenance.sign@1",
+            "inputs": {"file": {"path": mislabeled}},
+            "settings": {},
+            "output_dir": self.tmp.name,
+        })["outputs"]["file"]
+        self.assertEqual((signed["format"], signed["props"]["width"]), ("png", 16))
 
 
 if __name__ == "__main__":

@@ -9,7 +9,7 @@ PROVIDER = "segno"
 
 
 def generate_qr(inp, s, out_dir):
-    with open(inp, encoding="utf-8") as f:
+    with open(inp, encoding="utf-8-sig") as f:
         payload = f.read().strip()
     if not payload:
         raise ValueError("QR code text input is empty")
@@ -18,7 +18,7 @@ def generate_qr(inp, s, out_dir):
     border = int(s.get("border", 4))
     dark = str(s.get("dark", "#000000"))
     light = str(s.get("light", "#ffffff"))
-    qr = segno.make(payload, error=err)
+    qr = segno.make_qr(payload, error=err)
     out = os.path.join(out_dir, "qr.svg")
     qr.save(out, scale=scale, border=border, dark=dark, light=light)
     w, h = qr.symbol_size(scale=scale, border=border)
