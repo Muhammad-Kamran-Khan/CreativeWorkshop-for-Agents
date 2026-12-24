@@ -201,6 +201,16 @@ Every utility here exists because these people and projects built it first. Than
 <sub>46 pioneers · who built what: [PIONEERS.md](PIONEERS.md)</sub>
 <!-- pioneers:end -->
 
+## Star History
+
+<a href="https://www.star-history.com/?repos=imagine-art%2FCreativeWorkshop-for-Agents&type=date&legend=top-left">
+ <picture>
+   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/chart?repos=imagine-art/CreativeWorkshop-for-Agents&type=date&theme=dark&legend=top-left" />
+   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/chart?repos=imagine-art/CreativeWorkshop-for-Agents&type=date&legend=top-left" />
+   <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=imagine-art/CreativeWorkshop-for-Agents&type=date&legend=top-left" />
+ </picture>
+</a>
+
 ## License
 
 CreativeWorkshop is an [Imagine Art](https://www.imagine.art) project licensed under
