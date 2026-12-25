@@ -50,6 +50,8 @@ class CLI:
             return self._fail({"code": "cli.unknown-verb", "message": f"unknown command {verb!r}",
                                "fix": "use one of: search, describe, plan, run, inspect, add"})
         try:
+            if verb == "search":
+                _check_search_flags(args)
             code = handler(*_parse(args, self.registry)) or 0
             sys.stdout.flush()
             return code
@@ -67,11 +69,6 @@ class CLI:
     # ------------------------------------------------------------ verbs
 
     def cmd_search(self, words, options):
-        unknown = sorted(options.get("settings", {}))
-        if unknown:
-            flag = "--" + unknown[0].replace("_", "-")
-            return self._fail({"code": "cli.usage", "message": f"unknown search flag {flag}",
-                               "fix": "search filters are --in Type and --out Type, e.g. cw search blur --in Video"})
         in_type = self._type(options.get("in"))
         out_type = self._type(options.get("out"))
         found = self.registry.search(" ".join(words), in_type, out_type)
@@ -319,6 +316,15 @@ class CLI:
         if error.get("fix"):
             print(f"  {c['d']}fix:{c['r']} {error['fix']}", file=sys.stderr)
         return 1
+
+
+def _check_search_flags(args):
+    # Check the original spelling before the shared parser treats typos as utility settings.
+    for arg in args:
+        flag = arg.partition("=")[0]
+        if flag.startswith("--") and flag not in ("--in", "--out", "--explain", "--output"):
+            raise _error("cli.usage", f"unknown search flag {flag}",
+                         "search filters are --in Type and --out Type, e.g. cw search blur --in Video")
 
 
 def _parse(args, registry):
