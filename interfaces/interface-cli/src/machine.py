@@ -67,6 +67,11 @@ class CLI:
     # ------------------------------------------------------------ verbs
 
     def cmd_search(self, words, options):
+        unknown = sorted(options.get("settings", {}))
+        if unknown:
+            flag = "--" + unknown[0].replace("_", "-")
+            return self._fail({"code": "cli.usage", "message": f"unknown search flag {flag}",
+                               "fix": "search filters are --in Type and --out Type, e.g. cw search blur --in Video"})
         in_type = self._type(options.get("in"))
         out_type = self._type(options.get("out"))
         found = self.registry.search(" ".join(words), in_type, out_type)
