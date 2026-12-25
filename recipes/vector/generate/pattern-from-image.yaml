@@ -1,0 +1,8 @@
+recipe: vector.generate.pattern-from-image
+version: 1.0.0
+summary: Make a seamless background pattern in the colours of a logo or photo.
+input: Image
+output: Vector
+steps:
+  - image.analyze.palette:   { colors: 5 }
+  - vector.generate.pattern: { style: triangles }
