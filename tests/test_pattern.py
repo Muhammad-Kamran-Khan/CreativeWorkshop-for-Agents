@@ -87,10 +87,10 @@ class Patterns(unittest.TestCase):
         # a single tile repeated as a background must match the middle of a picture drawn three tiles wide
         for style in STYLES:
             with self.subTest(style):
-                _, _, tile = self.render(self.pattern(style=style))
-                width, _, big = self.render(self.pattern(style=style, repeat=3))
-                self.assertEqual(width, 384)
-                middle = [row[128:256] for row in big[128:256]]
+                across, down, tile = self.render(self.pattern(style=style))
+                width, height, big = self.render(self.pattern(style=style, repeat=3))
+                self.assertEqual((width, height), (3 * across, 3 * down))
+                middle = [row[across:2 * across] for row in big[down:2 * down]]
                 self.assertLess(share_different(tile, middle), 0.005)
                 self.assertGreater(len({p for row in tile for p in row}), 2, "the tile is blank")
 
@@ -101,6 +101,13 @@ class Patterns(unittest.TestCase):
                     source = self.pattern(style=style)
                     after = self.render(self.run_block(tool, source))[2]
                     self.assertLess(share_different(self.render(source)[2], after), 0.01)
+
+    def test_cropping_to_content_leaves_the_tile_the_same_size(self):
+        for style in STYLES:
+            with self.subTest(style):
+                source = self.pattern(style=style)
+                cropped = self.render(self.run_block("vector.svg.crop-to-content", source))
+                self.assertEqual(cropped[:2], self.render(source)[:2])
 
     def test_it_becomes_a_pdf(self):
         pdf = self.run_block("vector.convert.pdf", self.pattern(style="dots"))

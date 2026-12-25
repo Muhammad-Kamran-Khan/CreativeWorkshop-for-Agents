@@ -8,7 +8,7 @@ outputs:
 settings:
   style:      { type: string, enum: [dots, blobs, stripes, waves, triangles, hexagons], default: triangles, description: "which shapes repeat; triangles gives a low-poly look" }
   seed:       { type: integer, minimum: 0, maximum: 1000000, default: 1, description: "change it for another variation; the same number gives the same pattern" }
-  size:       { type: integer, minimum: 64, maximum: 4096, default: 512, description: "width and height of one repeating tile in pixels" }
+  size:       { type: integer, minimum: 64, maximum: 4096, default: 512, description: "width of one repeating tile in pixels; its height matches, except that hexagons adjust it to stay regular" }
   cells:      { type: integer, minimum: 2, maximum: 32, default: 8, description: "shapes across one tile" }
   shade:      { type: number, minimum: 0, maximum: 0.3, default: 0.06, description: "how much lightness varies from shape to shape" }
   background: { type: string, enum: [palette, none], default: palette, description: "behind dots and blobs: the first palette colour, or nothing" }

@@ -195,10 +195,21 @@ def _pattern_triangles(rng, size, cells):
     return shapes
 
 
+def _pattern_hex_rows(cells):
+    """The even number of rows that brings a tile of regular hexagons closest to square."""
+    return max(2, 2 * round(cells / math.sqrt(3)))
+
+
+def _pattern_height(style, size, cells):
+    if style != "hexagons":
+        return size
+    return round(_pattern_hex_rows(cells) * size / cells * math.sqrt(3) / 2)
+
+
 def _pattern_hexagons(rng, size, cells):
-    # an even number of rows lets the half step of every other row repeat; hexagons stretch a little to fit
-    rows = max(2, 2 * round(cells / math.sqrt(3)))
-    across, down = size / cells, size / rows
+    # an even number of rows lets the half step of every other row repeat
+    rows = _pattern_hex_rows(cells)
+    across, down = size / cells, _pattern_height("hexagons", size, cells) / rows
     return [("polygon", [(x * across, y * down) for x, y in
                          ((i + (j % 2) / 2 + dx, j + dy) for dx, dy in
                           ((0, -2 / 3), (0.5, -1 / 3), (0.5, 1 / 3), (0, 2 / 3), (-0.5, 1 / 3), (-0.5, -1 / 3)))])
@@ -227,16 +238,71 @@ def _pattern_shifted(shape, dx, dy):
     return shape[0], [(x + dx, y + dy) for x, y in shape[1]]
 
 
-def _pattern_wrap(shape, size, repeat=1):
+def _pattern_wrap(shape, size, repeat=1, height=None):
     """Every copy of a shape, one tile apart, that shows on a picture `repeat` tiles wide and high."""
-    copies, edge = [], size * repeat
-    for dy in range(-size, size * (repeat + 1), size):
+    height = height or size
+    copies = []
+    for dy in range(-height, height * (repeat + 1), height):
         for dx in range(-size, size * (repeat + 1), size):
             copy = _pattern_shifted(shape, dx, dy)
             left, top, right, bottom = _pattern_bounds(copy)
-            if right > 1e-6 and bottom > 1e-6 and left < edge - 1e-6 and top < edge - 1e-6:
+            if right > 1e-6 and bottom > 1e-6 and left < size * repeat - 1e-6 and top < height * repeat - 1e-6:
                 copies.append(copy)
     return copies
+
+
+def _pattern_points(shape):
+    """The outline of any shape as straight edges, fine enough to look round."""
+    if shape[0] == "polygon":
+        return shape[1]
+    if shape[0] == "circle":
+        _, x, y, r = shape
+        return _pattern_ring(x, y, r, 64)
+    p, points = shape[1], []
+    n = len(p)
+    for i in range(n):      # the same smooth curve that _outline draws
+        a, b, c, d = p[i - 1], p[i], p[(i + 1) % n], p[(i + 2) % n]
+        one = (b[0] + (c[0] - a[0]) / 6, b[1] + (c[1] - a[1]) / 6)
+        two = (c[0] - (d[0] - b[0]) / 6, c[1] - (d[1] - b[1]) / 6)
+        for step in range(12):
+            t = step / 12
+            u = 1 - t
+            points.append(tuple(u ** 3 * b[k] + 3 * u * u * t * one[k] + 3 * u * t * t * two[k] + t ** 3 * c[k]
+                                for k in (0, 1)))
+    return points
+
+
+def _pattern_overlap(style, shape, by=0.5):
+    """A tile grown a little under its neighbours, so smoothing leaves no hairline between them."""
+    points = shape[1]
+    if style == "waves":      # a long band: only its lower edge (the second half) needs to move
+        half = len(points) // 2
+        return "polygon", points[:half] + [(x, y + by) for x, y in points[half:]]
+    cx, cy = (sum(p[k] for p in points) / len(points) for k in (0, 1))
+    return "polygon", [(x + by * (x - cx) / (math.hypot(x - cx, y - cy) or 1),
+                        y + by * (y - cy) / (math.hypot(x - cx, y - cy) or 1)) for x, y in points]
+
+
+def _pattern_clip(shape, width, height):
+    """The shape cut to the picture, so that nothing hangs over its edges. None when nothing is left."""
+    left, top, right, bottom = _pattern_bounds(shape)
+    if left >= 0 and top >= 0 and right <= width and bottom <= height:
+        return shape                      # wholly inside: keep circles and curves as they are
+    points = _pattern_points(shape)
+    for axis, limit, sign in ((0, 0, 1), (0, width, -1), (1, 0, 1), (1, height, -1)):
+        kept = []
+        for i, b in enumerate(points):
+            a = points[i - 1]
+            a_in, b_in = sign * (a[axis] - limit) >= 0, sign * (b[axis] - limit) >= 0
+            if a_in != b_in:
+                t = (limit - a[axis]) / (b[axis] - a[axis])
+                kept.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+            if b_in:
+                kept.append(b)
+        points = kept
+        if len(points) < 3:
+            return None
+    return "polygon", points
 
 
 def _pattern_layout(style, seed, size, cells):
@@ -443,13 +509,14 @@ def generate_pattern(params):
                 break
         return i
 
-    width = size * s["repeat"]
-    svg = ET.Element("svg", xmlns="http://www.w3.org/2000/svg", width=str(width), height=str(width),
-                     viewBox=f"0 0 {width} {width}")
+    tile_height = _pattern_height(style, size, s["cells"])
+    width, height = size * s["repeat"], tile_height * s["repeat"]
+    svg = ET.Element("svg", xmlns="http://www.w3.org/2000/svg", width=str(width), height=str(height),
+                     viewBox=f"0 0 {width} {height}")
     ET.SubElement(svg, "title").text = f"Seamless {style} pattern, seed {s['seed']}"
     # plain shapes on one canvas, with no references or nesting, so every SVG tool reads it the same way
     if s["background"] == "palette" and not tiled:
-        ET.SubElement(svg, "rect", width=str(width), height=str(width), **_paint(background))
+        ET.SubElement(svg, "rect", width=str(width), height=str(height), **_paint(background))
 
     chosen = []
     for n, shape in enumerate(shapes):
@@ -461,9 +528,12 @@ def generate_pattern(params):
             light = color.convert("oklab")["lightness"] + shade * (2 * rng.random() - 1)
             color = color.convert("oklab").set("lightness", min(1.0, max(0.0, light)))
         paint = _paint(color)
-        if tiled and "fill-opacity" not in paint:      # covers the hairline that smoothing leaves between tiles
-            paint.update({"stroke": paint["fill"], "stroke-width": "0.6"})
-        for copy in _pattern_wrap(shape, size, s["repeat"]):
+        if tiled and "fill-opacity" not in paint:      # see-through tiles would darken where they overlap
+            shape = _pattern_overlap(style, shape)
+        for copy in _pattern_wrap(shape, size, s["repeat"], tile_height):
+            copy = _pattern_clip(copy, width, height)
+            if copy is None:
+                continue
             if copy[0] == "circle":
                 ET.SubElement(svg, "circle", cx=f"{copy[1]:.2f}", cy=f"{copy[2]:.2f}", r=f"{copy[3]:.2f}", **paint)
             else:
@@ -471,7 +541,7 @@ def generate_pattern(params):
 
     path = os.path.join(params["output_dir"], "pattern.svg")
     ET.ElementTree(svg).write(path, encoding="utf-8")
-    props = {"width": width, "height": width, "tile": size, "style": style, "seed": s["seed"]}
+    props = {"width": width, "height": height, "tile": size, "style": style, "seed": s["seed"]}
     return {"outputs": {"vector": {"path": path, "format": "svg", "props": props}}}
 
 

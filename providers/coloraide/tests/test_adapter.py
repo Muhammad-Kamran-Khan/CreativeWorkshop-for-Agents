@@ -3,6 +3,7 @@
     .cw/envs/coloraide/bin/python -I providers/coloraide/tests/test_adapter.py
 """
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -457,13 +458,14 @@ class Patterns(unittest.TestCase):
             for cells in (2, 3, 9, 32):
                 with self.subTest(style=style, cells=cells):
                     shapes, _ = adapter._pattern_layout(style, 3, 512, cells)
-                    drawn = [c for shape in shapes for c in adapter._pattern_wrap(shape, 512)]
+                    height = adapter._pattern_height(style, 512, cells)
+                    drawn = [c for shape in shapes for c in adapter._pattern_wrap(shape, 512, 1, height)]
                     corners = {tuple(round(v, 3) for v in adapter._pattern_bounds(c)) for c in drawn}
                     # whatever shows at one edge must also arrive from the opposite side
                     for copy in drawn:
-                        for dx, dy in ((512, 0), (-512, 0), (0, 512), (0, -512)):
+                        for dx, dy in ((512, 0), (-512, 0), (0, height), (0, -height)):
                             left, top, right, bottom = adapter._pattern_bounds(adapter._pattern_shifted(copy, dx, dy))
-                            if right > 0.01 and bottom > 0.01 and left < 511.99 and top < 511.99:
+                            if right > 0.01 and bottom > 0.01 and left < 511.99 and top < height - 0.01:
                                 self.assertIn(tuple(round(v, 3) for v in (left, top, right, bottom)), corners)
 
     def test_only_palette_colours_are_used_when_shade_is_off(self):
@@ -492,6 +494,26 @@ class Patterns(unittest.TestCase):
         root = ET.fromstring(self.make(repeat=3, size=100))
         self.assertEqual(root.get("width"), "300")
         self.assertGreater(len(self.shapes(self.make(repeat=3))), 6 * len(self.shapes(self.make())))
+
+    def test_hexagons_stay_regular(self):
+        for cells in (2, 3, 8, 32):
+            with self.subTest(cells=cells):
+                shape = adapter._pattern_layout("hexagons", 1, 512, cells)[0][0][1]
+                sides = [math.dist(shape[i - 1], shape[i]) for i in range(6)]
+                # the height is a whole number of pixels, which is the only unevenness left
+                self.assertLess(max(sides) - min(sides), 0.5)
+
+    def test_nothing_reaches_past_the_picture(self):
+        for style in self.STYLES:
+            with self.subTest(style):
+                height = adapter._pattern_height(style, 512, 8)
+                for shape in adapter._pattern_layout(style, 1, 512, 8)[0]:
+                    for copy in adapter._pattern_wrap(shape, 512, 1, height):
+                        cut = adapter._pattern_clip(copy, 512, height)
+                        if cut:
+                            left, top, right, bottom = adapter._pattern_bounds(cut)
+                            # curves wholly inside keep their generous bounds
+                            self.assertTrue(left > -0.01 and top > -0.01 and right < 512.01 and bottom < height + 0.01)
 
     def test_a_bad_palette_says_so(self):
         self.assertEqual(self.make(colors=[])["data"]["code"], "provider.failed")
