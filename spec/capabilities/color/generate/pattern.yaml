@@ -1,4 +1,4 @@
-capability: vector.generate.pattern
+capability: color.generate.pattern
 version: 1.0.0
 summary: Generate a seamless SVG background pattern from the colours of a palette.
 inputs:

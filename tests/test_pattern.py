@@ -81,7 +81,7 @@ class Patterns(unittest.TestCase):
         return pixels(self.run_block("vector.render.raster", vector))
 
     def pattern(self, **settings):
-        return self.run_block("vector.generate.pattern", self.palette, **{"size": 128, "cells": 4, **settings})
+        return self.run_block("color.generate.pattern", self.palette, **{"size": 128, "cells": 4, **settings})
 
     def test_the_tile_is_what_an_endless_pattern_shows(self):
         # a single tile repeated as a background must match the middle of a picture drawn three tiles wide
@@ -117,7 +117,7 @@ class Patterns(unittest.TestCase):
     def test_a_palette_from_an_existing_utility_goes_straight_in(self):
         colour = self.write("colour.json", {"color": "#ff6600"})
         harmony = self.run_block("color.palette.harmony", colour, harmony="triad")
-        made = self.run_block("vector.generate.pattern", harmony, style="dots", shade=0)
+        made = self.run_block("color.generate.pattern", harmony, style="dots", shade=0)
         with open(harmony, encoding="utf-8") as f:
             wanted = {c["hex"] for c in json.load(f)["colors"]}
         with open(made, encoding="utf-8") as f:
@@ -129,13 +129,13 @@ class Patterns(unittest.TestCase):
         found = self.run_block("image.analyze.palette", image, colors=5)
         with open(found, encoding="utf-8") as f:
             wanted = [tuple(c["rgb"]) for c in json.load(f)["colors"]]
-        rows = self.render(self.run_block("vector.generate.pattern-from-image", image))[2]
+        rows = self.render(self.run_block("image.generate.pattern-from-image", image))[2]
         sample = [p for row in rows[::8] for p in row[::8]]
         near = sum(any(max(abs(a - b) for a, b in zip(p, w)) <= 48 for w in wanted) for p in sample)
         self.assertGreater(near / len(sample), 0.95)
 
     def test_the_wallpaper_recipe_makes_a_large_picture(self):
-        width, height, rows = pixels(self.run_block("vector.generate.wallpaper", self.palette))
+        width, height, rows = pixels(self.run_block("color.generate.wallpaper", self.palette))
         self.assertEqual((width, height), (2048, 2048))
         self.assertGreater(len({p for row in rows[::16] for p in row[::16]}), 3)
 

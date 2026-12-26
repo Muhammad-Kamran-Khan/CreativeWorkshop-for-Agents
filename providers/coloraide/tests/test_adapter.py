@@ -434,7 +434,7 @@ class Patterns(unittest.TestCase):
         with open(source, "w", encoding="utf-8") as f:
             json.dump({"colors": list(colors)}, f)
         request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
-            "capability": "vector.generate.pattern@1", "settings": {**self.DEFAULTS, **settings},
+            "capability": "color.generate.pattern@1", "settings": {**self.DEFAULTS, **settings},
             "inputs": {"palette": {"path": source}}, "output_dir": out}}
         done = subprocess.run([sys.executable, "-I", ADAPTER], input=json.dumps(request) + "\n",
                               capture_output=True, text=True, check=True)
@@ -486,6 +486,12 @@ class Patterns(unittest.TestCase):
     def test_one_colour_still_shows_a_pattern(self):
         data = self.make(colors=["#336699"], style="dots", shade=0)
         self.assertNotIn("#336699", {e.get("fill") for e in self.shapes(data)})
+
+    def test_one_colour_has_contrast_in_every_tiled_style(self):
+        for style in ("stripes", "waves", "triangles", "hexagons"):
+            with self.subTest(style=style):
+                shapes = self.shapes(self.make(colors=["#336699"], style=style, shade=0))
+                self.assertGreater(len({e.get("fill") for e in shapes}), 1)
 
     def test_transparency_background_and_repeat(self):
         data = self.make(colors=["#00000000", "#ff000080"], style="dots", shade=0)

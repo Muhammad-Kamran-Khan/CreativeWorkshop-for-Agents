@@ -24,7 +24,7 @@ bindings:
   - color.palette.scale@1
   - color.palette.swatches@1
   - color.palette.export-tokens@1
-  - vector.generate.pattern@1
+  - color.generate.pattern@1
 version: 0.3.0
 status: experimental
 license: Apache-2.0

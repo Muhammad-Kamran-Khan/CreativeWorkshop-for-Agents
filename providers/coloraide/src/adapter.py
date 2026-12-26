@@ -498,7 +498,8 @@ def generate_pattern(params):
     shapes, rng = _pattern_layout(style, s["seed"], size, s["cells"])
     tiled = style in ("stripes", "waves", "triangles", "hexagons")      # these leave no gaps
     if tiled:
-        inks, weights = colors, shares
+        # A one-colour palette still needs the contrasting ink when shading is disabled.
+        inks, weights = [background, *inks], [shares[0], *weights]
 
     def pick(avoid=()):
         choices = [i for i in range(len(inks)) if i not in avoid] or list(range(len(inks)))
@@ -546,7 +547,7 @@ def generate_pattern(params):
 
 
 CAPABILITIES = {
-    "vector.generate.pattern": generate_pattern,
+    "color.generate.pattern": generate_pattern,
     "color.convert.values": convert_values,
     "color.accessibility.contrast": accessibility_contrast,
     "color.accessibility.simulate-cvd": accessibility_simulate_cvd,
