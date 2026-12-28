@@ -1,0 +1,16 @@
+capability: design.brand.apply-kit
+version: 1.0.0
+title: Apply a brand kit to a layout
+summary: Render a branded social card, Open Graph banner, poster, or slide from a JSON brief or featured image using a brand kit archive or reference brand image.
+inputs:
+  source: { type: Any, primary: true }
+  kit: { type: Any }
+outputs:
+  image: { type: Image, primary: true }
+settings:
+  layout: { type: string, enum: [social-card, og-banner, poster, slide], default: social-card, description: "target canvas format and grid layout" }
+  headline: { type: string, default: "", description: "override or provide the main headline text" }
+  subhead: { type: string, default: "", description: "override or provide the supporting subheadline text" }
+  eyebrow: { type: string, default: "", description: "override or provide the small eyebrow label above the headline" }
+  theme: { type: string, enum: [auto, light, dark], default: auto, description: "surface theme override: auto follows the kit default, or force light or dark" }
+deterministic: true

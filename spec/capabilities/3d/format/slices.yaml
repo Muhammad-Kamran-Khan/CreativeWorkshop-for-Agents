@@ -1,0 +1,15 @@
+capability: 3d.format.slices
+version: 1.0.0
+summary: Cut a 3D model into flat layers and lay them out as an SVG for a laser cutter or CNC router, ready to stack and glue.
+inputs:
+  mesh: { type: Mesh, primary: true, description: "a closed solid, in millimetres unless you give its height" }
+outputs:
+  vector: { type: Vector, primary: true, description: "one sheet in millimetres: red lines to cut and blue layer numbers to engrave" }
+settings:
+  thickness: { type: number, minimum: 0.1, maximum: 100, default: 3, description: "thickness of your material in millimetres; measure it, as 3 mm plywood is often thinner" }
+  height: { type: number, minimum: 0, maximum: 5000, default: 0, description: "height of the finished object in millimetres; 0 keeps the size of the model" }
+  up: { type: string, enum: [auto, x, y, z], default: auto, description: "the direction to stack in; auto takes z for STL, 3MF and PLY, and y for GLB and OBJ" }
+  sheet_width: { type: number, minimum: 20, maximum: 5000, default: 600, description: "width of the cutting bed in millimetres; layers continue in the next row" }
+  gap: { type: number, minimum: 0.5, maximum: 100, default: 3, description: "space between the parts in millimetres" }
+  numbers: { type: boolean, default: true, description: "engrave the number of each layer, counted from the bottom" }
+deterministic: true

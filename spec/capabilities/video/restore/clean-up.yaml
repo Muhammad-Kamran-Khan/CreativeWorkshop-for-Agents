@@ -1,0 +1,15 @@
+capability: video.restore.clean-up
+version: 1.0.0
+summary: Clean up old, dark or badly compressed video by removing grain, comb lines from tape and television, flicker and blocks.
+inputs:
+  video: { type: Video, primary: true }
+outputs:
+  video: { type: Video, primary: true, description: "same size, length and sound" }
+settings:
+  noise: { type: number, minimum: 0, maximum: 1, default: 0.4, description: "how much grain to remove; above about 0.7 fine detail softens too, 0 leaves the grain" }
+  comb_lines: { type: string, enum: [auto, remove, keep], default: auto, description: "thin stripes on moving edges in recordings from tape, DVD and television; auto looks for them first" }
+  smooth_motion: { type: boolean, default: false, description: "when removing comb lines, make a picture of both halves: twice as many pictures and movement as on a television" }
+  flicker: { type: boolean, default: false, description: "even out brightness that jumps, as in old film and time lapses" }
+  blocks: { type: boolean, default: false, description: "soften the square edges of strong compression" }
+  sharpen: { type: number, minimum: 0, maximum: 2, default: 0, description: "bring edges back after cleaning; 0.5 is gentle" }
+deterministic: true

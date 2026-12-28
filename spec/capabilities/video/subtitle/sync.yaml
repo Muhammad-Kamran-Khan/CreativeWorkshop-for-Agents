@@ -1,0 +1,20 @@
+capability: video.subtitle.sync
+version: 1.0.0
+summary: Move every subtitle line earlier or later by the same amount, and stretch timing that drifts because it was prepared at a different frame rate, until each line sits where the person in the video is talking, without changing the words, the line breaks, or the file format.
+inputs:
+  subtitle: { type: Subtitle, primary: true }
+  video:    { type: Video }
+outputs:
+  subtitle: { type: Subtitle, primary: true }
+settings:
+  max_offset:
+    type: number
+    minimum: 0.5
+    maximum: 120.0
+    default: 30.0
+    description: How many seconds earlier or later the captions may move.
+  correct_speed:
+    type: boolean
+    default: true
+    description: Also correct captions that drift because they were timed at a different frame rate.
+deterministic: true

@@ -1,0 +1,16 @@
+recipe: video.review.preflight-kit
+version: 1.0.0
+summary: Review a finished video, with a storyboard, first-frame color scopes, cut timestamps, black or frozen interval flags and social upload checks.
+inputs: { clip: Video }
+outputs:
+  contact-sheet: { type: Image, from: $sheet }
+  color-scopes:  { type: Image, from: $scopes }
+  cut-timestamps: { type: Data, from: $cuts }
+  review-flags:   { type: Data, from: $flags }
+  upload-check:   { type: Data, from: $check }
+steps:
+  sheet:  { use: video.frames.contact-sheet,  in: $inputs.clip, with: { columns: 4, rows: 3, tile_width: 320 } }
+  scopes: { use: video.analyze.color-scopes,   in: $inputs.clip, with: { time: 0 } }
+  cuts:   { use: video.analyze.detect-scenes,  in: $inputs.clip }
+  flags:  { use: video.analyze.review-flags,   in: $inputs.clip }
+  check:  { use: video.analyze.social-ready,   in: $inputs.clip, with: { on_fail: report } }

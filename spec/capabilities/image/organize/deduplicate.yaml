@@ -1,0 +1,15 @@
+capability: image.organize.deduplicate
+version: 1.0.0
+summary: Make a new ZIP with one copy of each photo and a report of the duplicates, including resized or recompressed copies.
+inputs:
+  photos: { type: Archive, primary: true, description: "a ZIP of pictures; folders inside are fine" }
+outputs:
+  report: { type: Data, primary: true, description: "every group of copies with the one to keep, and what was skipped" }
+  unique: { type: Archive, description: "the photos without their copies, untouched and under their own names" }
+settings:
+  likeness:
+    type: string
+    enum: [strict, normal, loose]
+    default: normal
+    description: "strict finds the same photo saved again; normal also forgives strong compression and small edits; loose groups photos that look very similar, so check the report"
+deterministic: true

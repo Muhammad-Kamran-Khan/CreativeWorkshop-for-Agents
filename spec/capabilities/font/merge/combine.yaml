@@ -1,0 +1,29 @@
+capability: font.merge.combine
+version: 1.0.0
+summary: Combine two fonts into one file, such as a Latin font with the Urdu, Arabic, Hindi or Greek letters of another.
+inputs:
+  font: { type: Font, primary: true, description: "the main font; all its characters, its name and its look stay" }
+  other: { type: Font, description: "the font to take the missing characters from" }
+outputs:
+  font: { type: Font, primary: true, description: "one font file with the characters of both" }
+settings:
+  scale:
+    type: number
+    minimum: 0.25
+    maximum: 4
+    default: 1
+    description: "size of the added characters, so that both scripts look equally big; 1.15 makes them 15% bigger"
+  unicodes:
+    type: string
+    default: ""
+    description: "take only these characters, as ranges such as U+0600-06FF,U+0750-077F for Arabic and Urdu; empty takes everything the main font lacks"
+  family:
+    type: string
+    default: ""
+    description: "name of the combined font; empty keeps the name of the main font"
+  format:
+    type: string
+    enum: [ttf, woff2, woff]
+    default: ttf
+    description: "ttf installs on a computer or phone; woff2 is for websites"
+deterministic: true

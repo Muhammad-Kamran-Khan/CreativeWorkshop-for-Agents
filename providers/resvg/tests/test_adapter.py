@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
@@ -45,6 +46,57 @@ class ResvgTests(unittest.TestCase):
         }})[0]["result"]["outputs"]["image"]
         self.assertEqual((res["props"]["width"], res["props"]["height"]), (96, 96))
 
+    def test_svg_in_other_encodings(self):
+        drawing = ('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><title>Caf\u00e9</title>'
+                   '<style>:root{--c:#0000ff}</style><rect id="caf\u00e9" width="20" height="10" fill="var(--c)"/></svg>')
+        plain = os.path.join(self.tmp, "plain.svg")
+        with open(plain, "w", encoding="utf-8") as f:
+            f.write(drawing)
+        path = os.path.join(self.tmp, "encoded.svg")
+
+        def run(capability, source):
+            res = self.call({"method": "invoke", "params": {"capability": capability, "settings": {},
+                                                            "inputs": {"vector": {"path": source}}, "output_dir": self.tmp}})[0]
+            self.assertIn("result", res, res)
+            (out,) = res["result"]["outputs"].values()
+            with open(out["path"], "rb") as f:
+                return f.read()
+
+        for capability in ("vector.render.raster@1", "vector.svg.normalize@1", "vector.text.to-path@1"):
+            expected = run(capability, plain)
+            for encoding, name in (("utf-16", "UTF-16"), ("utf-16-le", "UTF-16"), ("utf-16-be", None), ("iso8859-1", "ISO-8859-1"),
+                                   ("cp1252", "windows-1252"), ("utf-8-sig", "UTF-8")):
+                with self.subTest(capability=capability, encoding=encoding):
+                    declaration = f'<?xml version="1.0" encoding="{name}"?>\n' if name else ""
+                    with open(path, "wb") as f:
+                        f.write((declaration + drawing).encode(encoding))
+                    self.assertEqual(run(capability, path), expected)
+        self.assertEqual([name for name in os.listdir(self.tmp) if name.startswith("tmp")], [])      # no copy is left behind
+
+    def test_shift_jis_link_warnings_use_the_original_folder(self):
+        folder = tempfile.mkdtemp(dir=self.tmp)
+        source = os.path.join(folder, "label.svg")
+        with open(source, "w", encoding="shift_jis") as f:
+            f.write('<?xml version="1.0" encoding="Shift_JIS"?>'
+                    '<svg xmlns="http://www.w3.org/2000/svg" width="30" height="20">'
+                    '<title>日本語</title><rect width="30" height="20"/>'
+                    '<image href="missing.png" width="10" height="8"/></svg>')
+        res = self.call({"method": "invoke", "params": {
+            "capability": "vector.render.raster@1", "settings": {},
+            "inputs": {"vector": {"path": source}}, "output_dir": self.tmp}})[0]
+        warnings = res["result"]["outputs"]["image"]["props"]["warnings"]
+        self.assertIn("missing.png", warnings[0])
+
+    def test_svg_in_an_unknown_encoding_is_refused(self):
+        path = os.path.join(self.tmp, "encoded.svg")
+        for declaration in ('<?xml version="1.0"?>', '<?xml version="1.0" encoding="unicode_escape"?>', '<?xml version="1.0" encoding="nonsense"?>'):
+            with self.subTest(declaration=declaration):
+                with open(path, "wb") as f:
+                    f.write((declaration + '<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><title>\u00e9</title></svg>').encode("latin-1"))
+                res = self.call({"method": "invoke", "params": {"capability": "vector.render.raster@1", "settings": {},
+                                                                "inputs": {"vector": {"path": path}}, "output_dir": self.tmp}})[0]
+                self.assertIn("UTF-8", res["error"]["message"])
+
     def test_oversized_render_is_refused_with_a_message(self):
         svg = os.path.join(self.tmp, "big.svg")
         with open(svg, "w", encoding="utf-8") as f:
@@ -54,6 +106,137 @@ class ResvgTests(unittest.TestCase):
             "inputs": {"vector": {"path": svg}}, "output_dir": self.tmp,
         }})[0]
         self.assertIn("131072x131072", res["error"]["message"])
+
+    def outline(self, font, capability="vector.text.to-path", **settings):
+        """Convert an SVG with one word."""
+        svg = os.path.join(self.tmp, "text.svg")
+        with open(svg, "w", encoding="utf-8") as f:
+            f.write(f'<svg xmlns="http://www.w3.org/2000/svg" width="200" height="60"><text y="40" font-size="30"{font}>Out</text></svg>')
+        res = self.call({"method": "invoke", "params": {"capability": capability + "@1", "settings": settings,
+                         "inputs": {"vector": {"path": svg, "format": "svg"}}, "output_dir": self.tmp}})[0]
+        if "error" in res:
+            return res["error"]["message"], None
+        output = res["result"]["outputs"]["vector"]
+        with open(output["path"], encoding="utf-8") as f:
+            return f.read(), output["props"]
+
+    def test_text_in_a_font_that_is_not_installed_is_kept(self):
+        for capability in ("vector.text.to-path", "vector.svg.normalize"):
+            for font in ("", ' font-family="sans-serif"', ' font-family="monospace"', ' font-family="fantasy"', ' font-family="No Such Font"',
+                         ' font-family="No Such Font, serif"'):
+                with self.subTest(capability=capability, font=font):
+                    svg, props = self.outline(font, capability)
+                    if props is None:       # a computer without any font
+                        self.assertIn("no font is installed", svg)
+                        continue
+                    self.assertEqual(props["paths"], 1)
+                    self.assertGreater(len(svg), 500)
+                    warnings = props.get("warnings", [])
+                    self.assertEqual(any("No Such Font" in warning for warning in warnings), "No Such" in font)
+                    self.assertEqual(len(warnings), int("No Such" in font))
+
+    def test_the_default_font_can_be_a_kind_of_font(self):
+        for kind in ("sans-serif", "monospace", "serif"):
+            by_default, props = self.outline("", default_font=kind)
+            if props is not None:
+                self.assertEqual(by_default, self.outline(f' font-family="{kind}"')[0])
+        _, props = self.outline("", default_font="No Such Font")
+        if props is not None:
+            self.assertEqual((props["paths"], props["warnings"]), (1, ['Font not installed, another one is used: "No Such Font"']))
+
+    def test_css_variables_have_their_values(self):
+        box = '<rect width="9" height="9" {}/>'
+        cases = {
+            box.format('fill="var(--fill-0, #00aaff)"'): '"#00aaff"',
+            box.format('fill="none" stroke="var( --s , rgb(1, 2, 3) )"'): 'stroke="#010203"',
+            "<style>:root{--c:red}rect{fill:var(--c)}</style>" + box.format(""): '"#ff0000"',
+            "<style>/* { */:root{--c:red}@media print{:root{--c:blue}}rect{fill:var(--c)}</style>" + box.format(""): '"#ff0000"',
+            "<style>@charset 'x';svg{--c:var(--d)}:root{--d:teal}</style>" + box.format('style="/* don\'t */fill:var(--c)"'): '"#008080"',
+            """<style>rect{font-family:'a\\'b';fill:red;stroke:var(--s, blue)}</style>""" + box.format(""): '"#ff0000"',
+            '<g style="--c:red"><g style="--d:var(--c);--c:blue">' + box.format('fill="var(--d)"') + "</g></g>": '"#0000ff"',
+            '<g style="--ink:red;--shade:var(--ink)">' + box.format('fill="var(--shade, blue)"') + "</g>": '"#ff0000"',
+            box.format('style="--shade:var(--ink, lime);--ink:red;fill:var(--shade)"'): '"#ff0000"',
+            '<g style="--c:red;--d:var(--c)">' + box.format('style="--c:blue;fill:var(--d)"') + "</g>": '"#ff0000"',
+            '<g style="--c:red">' + box.format('style="--d:var(--c);fill:var(--d)"') + "</g>": '"#ff0000"',
+            box.format('style="--a:var(--b);--b:var(--a, blue);fill:var(--a, lime)"'): '"#00ff00"',
+            '<g style="--c:lime"><g style="--c:navy">' + box.format('style="fill:VAR(--c)"') + "</g></g>": '"#000080"',
+            # Not sure or no value: as before
+            "<style>rect{fill:blue}.b{fill:var(--missing)}</style>" + box.format('class="b"'): '"#000000"',
+            "<style>:root{--c:blue}.a{--c:red}</style>" + box.format('class="a" fill="var(--c, lime)"'): '"#000000"',
+            '<style>.a{fill:var(--c, blue)}</style><g style="--c:red">' + box.format('class="a"') + "</g>": '"#000000"',
+            "<style>:root{--a:var(--b);--b:var(--a)}</style>" + box.format('fill="var(--a, red)"'): '"#ff0000"',
+        }
+        path = os.path.join(self.tmp, "variables.svg")
+        for capability in ("vector.svg.normalize", "vector.text.to-path"):
+            for artwork, expected in cases.items():
+                with self.subTest(capability=capability, artwork=artwork):
+                    with open(path, "w", encoding="utf-8") as f:
+                        f.write(f'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">{artwork}</svg>')
+                    output = self.call({"method": "invoke", "params": {"capability": capability + "@1", "settings": {},
+                                        "inputs": {"vector": {"path": path}}, "output_dir": self.tmp}})[0]["result"]["outputs"]["vector"]
+                    with open(output["path"], encoding="utf-8") as f:
+                        self.assertIn(expected, f.read())
+
+    def test_css_variables_without_an_end(self):
+        """Files made to keep the tool busy for hours."""
+        grow = "".join(f"--a{i}:var(--a{i + 1})var(--a{i + 1});" for i in range(60)) + "--a60:red;"
+        chain = "".join(f"--a{i}:var(--a{i + 1});" for i in range(2000)) + "--a2000:red;"
+        path = os.path.join(self.tmp, "busy.svg")
+        for style in (f":root{{{grow}}}", f":root{{{chain}}}", "/* " * 40000, "a " * 40000, "var(" * 40000, "var(--a," * 5000 + ")" * 5000):
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(f'<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><style>{style}</style>'
+                        + '<rect width="9" height="9" fill="var(--a0)"/>' * 500 + "</svg>")
+            start = time.monotonic()
+            res = self.call({"method": "invoke", "params": {"capability": "vector.svg.normalize@1", "settings": {},
+                             "inputs": {"vector": {"path": path}}, "output_dir": self.tmp}})[0]
+            self.assertIn("result", res)
+            self.assertLess(time.monotonic() - start, 20)
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["busy.svg", "normalized.svg"])
+
+    def test_css_variables_in_a_picture_and_a_linked_image(self):
+        """The picture is the same as without variables, and the image is still found."""
+        shutil.copyfile(os.path.join(ROOT, "conformance", "fixtures", "image", "landscape.png"), os.path.join(self.tmp, "photo.png"))
+        os.mkdir(os.path.join(self.tmp, "out"))
+        pictures = []
+        for name, paint in (("plain", "red"), ("variable", "var(--c, red)")):
+            path = os.path.join(self.tmp, name + ".svg")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write('<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40"><image href="photo.png" width="20" height="20"/>'
+                        f'<image href="gone.png" width="9" height="9"/><circle cx="30" cy="30" r="9" fill="{paint}"/></svg>')
+            image = self.call({"method": "invoke", "params": {"capability": "vector.render.raster@1", "settings": {},
+                               "inputs": {"vector": {"path": path}}, "output_dir": os.path.join(self.tmp, "out")}})[0]["result"]["outputs"]["image"]
+            self.assertEqual(image["props"]["warnings"], ["Missing linked SVG image: 'gone.png'"])
+            with open(image["path"], "rb") as f:
+                pictures.append(f.read())
+        self.assertEqual(pictures[0], pictures[1])
+
+    def test_render_reports_unavailable_relative_images_in_the_reply(self):
+        present = os.path.join(self.tmp, "ok image.png")
+        shutil.copyfile(os.path.join(ROOT, "conformance", "fixtures", "image", "landscape.png"), present)
+        svg = os.path.join(self.tmp, "card.svg")
+        with open(svg, "w", encoding="utf-8") as f:
+            f.write(
+                '<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">'
+                '<image href="ok%20image.png?v=2" width="1" height="1"/>'
+                '<image href="missing.png" width="1" height="1"/>'
+                '<image href="missing.png" width="1" height="1"/>'
+                '<filter id="filter"><feImage xlink:href="also_missing.png"/></filter>'
+                '<image href="https://example.com/a.png"/>'
+                '<image href="//example.com/a.png"/>'
+                '<image href="data:image/png;base64,AA=="/>'
+                '<image href="#fragment"/>'
+                '<image href="%2e%2e/outside.png"/>'
+                '</svg>'
+            )
+        result = self.call({"method": "invoke", "params": {
+            "capability": "vector.render.raster@1", "settings": {},
+            "inputs": {"vector": {"path": svg}}, "output_dir": self.tmp,
+        }})[0]["result"]["outputs"]["image"]
+        self.assertTrue(os.path.isfile(result["path"]))
+        self.assertEqual(result["props"]["warnings"], [
+            "Missing linked SVG image: 'missing.png'",
+            "Missing linked SVG image: 'also_missing.png'",
+        ])
 
 
 if __name__ == "__main__":

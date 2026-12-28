@@ -23,14 +23,16 @@
     "than more most way thing things like something stuff").split(" "));
 
   // Everyday phrases -> the words utilities are named with. Multi-word keys are matched first.
+  const OFFICE_PDF = ["office", "pdf"];
   const SYNONYMS = {
     "cut out": "background remove cutout", "remove bg": "background remove", "transparent background": "background remove",
     "black and white": "grayscale", "speech to text": "transcribe speech", "text to speech": "generate speech",
     "read aloud": "generate speech", "read text": "ocr text extract", "scanned page": "ocr text", "turn into": "convert", "change format": "convert format",
-    "word to pdf": "office pdf", "docx to pdf": "office pdf", "excel to pdf": "office pdf", "xlsx to pdf": "office pdf",
-    "powerpoint to pdf": "office pdf", "pptx to pdf": "office pdf",
+    "word to pdf": OFFICE_PDF, "docx to pdf": OFFICE_PDF, "excel to pdf": OFFICE_PDF, "xlsx to pdf": OFFICE_PDF,
+    "powerpoint to pdf": OFFICE_PDF, "pptx to pdf": OFFICE_PDF,
     "file size": "compress optimize", "smaller file": "compress optimize", "make smaller": "resize compress",
     "make bigger": "upscale resize", "higher resolution": "upscale", "3d model": "3d mesh model",
+    "chroma key": "green screen", "blue screen": "green screen", "hdr photos": "merge exposures",
     "speed up": "speed", "slow down": "speed", "colour blind": "simulate cvd", "color blind": "simulate cvd",
     bigger: "upscale resize scale", larger: "upscale resize", enlarge: "upscale resize", upscale: "upscale",
     smaller: "resize compress", shrink: "resize compress", downsize: "resize", reduce: "compress resize",
@@ -138,11 +140,14 @@
 
   function queryWords(query) {
     let text = " " + fold(query).replace(/[^a-z0-9]+/g, " ") + " ";
+    // Scanning a code reads its contents. Scanning a document still uses OCR.
+    if (/\b(qr|barcodes?)\b/.test(text)) text = text.replace(/\b(scan|decode)\b/g, "read");
     const groups = [];                                         // each group: [original, synonyms...]
     const phrases = Object.keys(SYNONYMS).filter((k) => k.includes(" ")).sort((a, b) => b.length - a.length);
     for (const p of phrases) {
       if (text.includes(" " + p + " ")) {
-        groups.push({ words: terms(SYNONYMS[p]) });
+        // An array marks separate concepts to match, such as office input and PDF output.
+        for (const term of [].concat(SYNONYMS[p])) groups.push({ words: terms(term) });
         text = text.replace(" " + p + " ", " ");
       }
     }

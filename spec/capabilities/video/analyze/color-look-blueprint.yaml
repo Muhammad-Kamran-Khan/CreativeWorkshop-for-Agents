@@ -1,0 +1,18 @@
+capability: video.analyze.color-look-blueprint
+version: 1.0.0
+summary: Reverse-engineer the color and lighting look of a reference video into a portable 3D LUT and a JSON color look blueprint, packed in one ZIP.
+inputs:
+  video: { type: Video, primary: true }
+outputs:
+  blueprint:
+    type: Archive
+    primary: true
+    description: >
+      ZIP with color-look.cube, a 3D LUT that gives neutral footage the reference look,
+      and color-look.json, a version 1 blueprint with tonal percentiles, black and white
+      points, midtone gamma, shadows, midtones and highlights with their color casts,
+      saturation, color temperature, tint and the key palette.
+settings:
+  samples:  { type: integer, minimum: 1, maximum: 120, default: 12, description: "how many frames to sample evenly across the video" }
+  lut_size: { type: integer, minimum: 9, maximum: 65, default: 33, description: "grid points per channel in the 3D LUT" }
+deterministic: true

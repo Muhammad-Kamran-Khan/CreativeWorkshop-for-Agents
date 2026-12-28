@@ -1,0 +1,14 @@
+recipe: video.web.playback-kit
+version: 1.0.0
+summary: "Prepare a web video player with adaptive HLS, a timestamped scrub sprite atlas, poster and compact MP4 fallback."
+inputs: { clip: Video }
+outputs:
+  stream: { type: Archive, from: $stream }
+  scrub-atlas: { type: Archive, from: $atlas }
+  poster: { type: Image, from: $poster }
+  fallback: { type: Video, from: $fallback }
+steps:
+  stream: { use: video.encode.package-stream, in: $inputs.clip, with: {"format":"hls","ladder":[720,480,360],"segment_duration":4} }
+  atlas: { use: video.frames.to-sprite-sheet, in: $inputs.clip, with: {"frames":48,"columns":8,"tile_width":160,"max_rows":6} }
+  poster: { use: video.frames.thumbnail, in: $inputs.clip, with: {"width":1280} }
+  fallback: { use: video.encode.compress, in: $inputs.clip, with: {"crf":26,"preset":"fast","max_width":1280} }

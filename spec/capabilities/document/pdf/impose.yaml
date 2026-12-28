@@ -1,0 +1,35 @@
+capability: document.pdf.impose
+version: 1.0.0
+summary: Arrange two or four PDF pages per sheet in reading order for printing handouts.
+inputs:
+  document: { type: Document, primary: true }
+outputs:
+  document: { type: Document, primary: true }
+settings:
+  pages_per_sheet:
+    type: integer
+    enum: [2, 4]
+    default: 2
+    description: Use two columns with one row for 2-up or two rows for 4-up.
+  paper:
+    type: string
+    enum: [a3, a4, a5, us-letter, us-legal]
+    default: a4
+    description: Size of each printed sheet.
+  orientation:
+    type: string
+    enum: [landscape, portrait]
+    default: landscape
+    description: Direction of the whole sheet.
+  binding:
+    type: string
+    enum: [left, right]
+    default: left
+    description: Edge where each row starts. Rows always run from top to bottom.
+  margin_mm:
+    type: number
+    minimum: 0
+    maximum: 50
+    default: 5
+    description: Space in millimetres around each page slot, including between pages.
+deterministic: true

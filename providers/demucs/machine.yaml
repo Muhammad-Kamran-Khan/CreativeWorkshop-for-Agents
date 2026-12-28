@@ -1,0 +1,35 @@
+machine: demucs
+kind: provider
+implements: provider-protocol@1
+summary: Demucs v4 splits songs into vocals, drums, bass and other on the CPU with its htdemucs model. A download of about 300 MB.
+
+upstream:
+  repo: https://github.com/adefossez/demucs
+  version: "4.1.0"
+  license: MIT
+  forms: [library, cli]
+integration: library
+
+runtime:
+  type: venv
+  python: "3.12"
+  requirements: requirements.txt
+  network: none
+  files:
+    - path: model/955717e8.json
+      url: https://huggingface.co/adefossez/HTDemucs/resolve/cbc8a9b1a87023b7fd74e7b3412e6321c0eab003/955717e8.json
+      sha256: 12540373de858920b60002ebfbe17738860dbf2e89df625dc3b7875af2d28491
+    - path: model/955717e8.safetensors
+      url: https://huggingface.co/adefossez/HTDemucs/resolve/cbc8a9b1a87023b7fd74e7b3412e6321c0eab003/955717e8.safetensors
+      sha256: d9fa14133cfcc034a6758923bb3a8ca9f8dfd0b582134643bbf83f72c17576dd
+entry: src/adapter.py
+fusable: false
+
+bindings:
+  - audio.separate.stems@1
+  - audio.separate.vocals@1
+
+version: 0.1.0
+status: experimental
+license: Apache-2.0
+maintainers: []

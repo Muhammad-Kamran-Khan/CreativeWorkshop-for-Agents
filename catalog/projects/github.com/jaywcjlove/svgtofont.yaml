@@ -16,6 +16,7 @@ activity:
   latest_release: v6.6.0
   archived: false
 status: triaged
-selected_for:
+could_add:
 - vector.convert.icon-font
-notes: 'vector-design-font: Active icon-font builder: TTF/WOFF/WOFF2/SVG font plus CSS.'
+notes: 'vector-design-font: Active icon-font builder: TTF/WOFF/WOFF2/SVG font plus CSS.
+  Not needed: fontTools and Skia, already here, build the font.'

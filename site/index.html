@@ -3,26 +3,30 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>CreativeWorkshop · Creative tools for Claude and AI agents</title>
-  <meta name="description" content="Search 200+ free creative tools that run on your own computer: image, video, audio, vector, 3D, documents, fonts and colour. Open source, built for people and AI agents.">
+  <title>Free creative tools for AI agents | CreativeWorkshop</title>
+  <meta name="description" content="Use CreativeWorkshop with Claude Code, Codex or an MCP client to remove backgrounds, caption videos and edit PDFs on your computer. Browse prompts and commands.">
   <link rel="canonical" href="https://imagine-art.github.io/CreativeWorkshop-for-Agents/">
-  <meta name="theme-color" content="#0B0B0C">
-  <meta property="og:title" content="CreativeWorkshop · Creative tools for Claude and AI agents">
-  <meta property="og:description" content="Search 200+ creative tools that work today, built on open-source projects for people and AI agents.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#ffffff">
+  <script src="theme.js"></script>
+  <meta property="og:title" content="Free creative tools for AI agents | CreativeWorkshop">
+  <meta property="og:description" content="Use CreativeWorkshop with Claude Code, Codex or an MCP client to remove backgrounds, caption videos and edit PDFs on your computer. Browse prompts and commands.">
   <meta property="og:url" content="https://imagine-art.github.io/CreativeWorkshop-for-Agents/">
   <meta property="og:image" content="https://raw.githubusercontent.com/imagine-art/CreativeWorkshop-for-Agents/main/docs/brand/social-preview.png">
   <meta property="og:image:alt" content="CreativeWorkshop by Imagine Art">
   <meta property="og:type" content="website">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="assets/mark.svg" type="image/svg+xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link rel="preload" href="assets/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="style.css">
   <script type="application/ld+json">
     {
       "@context": "https://schema.org",
       "@type": "SoftwareSourceCode",
+      "@id": "https://imagine-art.github.io/CreativeWorkshop-for-Agents/#creativeworkshop",
+      "description": "CreativeWorkshop is a free, open-source toolkit for editing images, video, audio and documents on your computer with an AI agent or the command line.",
+      "isAccessibleForFree": true,
+      "runtimePlatform": ["macOS", "Windows", "Linux"],
       "name": "CreativeWorkshop",
       "url": "https://imagine-art.github.io/CreativeWorkshop-for-Agents/",
       "codeRepository": "https://github.com/imagine-art/CreativeWorkshop-for-Agents",
@@ -33,91 +37,240 @@
   </script>
 </head>
 <body>
-  <div class="glow" aria-hidden="true"></div>
-
   <header class="top">
-    <a class="brand" id="home-link" href="./" aria-label="CreativeWorkshop home"><img src="assets/mark.svg" alt="" width="28" height="28"><span>Creative<wbr>Workshop</span></a>
-    <nav aria-label="Main">
-      <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents#for-developers-and-ai-agent-power-users">Quickstart</a>
-      <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/interfaces/interface-mcp/README.md">MCP</a>
+    <a class="brand" id="home-link" href="./" aria-label="CreativeWorkshop home">
+      <img src="assets/mark.svg" alt="" width="36" height="36"><span>Creative<wbr>Workshop</span>
+    </a>
+    <nav aria-label="Main" popover id="navigation">
+      <a href="./" aria-current="page">Tools</a>
+      <a href="jobs/">Guides</a>
+      <a href="reference.html">Reference</a>
       <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/CONTRIBUTING.md">Contribute</a>
-      <a href="jobs/">Common jobs</a>
-      <a href="reference.html">All tools</a>
-      <a class="gh" href="https://github.com/imagine-art/CreativeWorkshop-for-Agents">
-        <svg viewBox="0 0 98 96" aria-hidden="true"><path d="M48.854 0C21.839 0 0 22 0 49.217c0 21.756 13.993 40.172 33.405 46.69 2.427.49 3.316-1.059 3.316-2.362 0-1.141-.08-5.052-.08-9.127-13.59 2.934-16.42-5.867-16.42-5.867-2.184-5.704-5.42-7.17-5.42-7.17-4.448-3.015.324-3.015.324-3.015 4.934.326 7.523 5.052 7.523 5.052 4.367 7.496 11.404 5.378 14.235 4.074.404-3.178 1.699-5.378 3.074-6.6-10.839-1.141-22.243-5.378-22.243-24.283 0-5.378 1.94-9.778 5.014-13.2-.485-1.222-2.184-6.275.486-13.038 0 0 4.125-1.304 13.426 5.052a46.97 46.97 0 0 1 12.214-1.63c4.125 0 8.33.571 12.213 1.63 9.302-6.356 13.427-5.052 13.427-5.052 2.67 6.763.97 11.816.485 13.038 3.155 3.422 5.015 7.822 5.015 13.2 0 18.905-11.404 23.06-22.324 24.283 1.78 1.548 3.316 4.481 3.316 9.126 0 6.6-.08 11.897-.08 13.526 0 1.304.89 2.853 3.316 2.364 19.412-6.52 33.405-24.935 33.405-46.691C97.707 22 75.788 0 48.854 0z"/></svg>
-        GitHub
-      </a>
+      <a class="mobile-github" href="https://github.com/imagine-art/CreativeWorkshop-for-Agents">GitHub</a>
+      <button type="button" id="theme" role="switch" aria-label="Dark mode" aria-checked="false" hidden>
+        <span>Dark mode</span>
+        <span class="track" aria-hidden="true">
+          <svg class="light" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+          <svg class="dark" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.8 14A9 9 0 0 1 10 3.2 9 9 0 1 0 20.8 14Z"/></svg>
+        </span>
+      </button>
     </nav>
+    <div class="actions">
+      <a class="gh" href="https://github.com/imagine-art/CreativeWorkshop-for-Agents" aria-label="GitHub">
+        <svg viewBox="0 0 98 96" aria-hidden="true"><path d="M48.854 0C21.839 0 0 22 0 49.217c0 21.756 13.993 40.172 33.405 46.69 2.427.49 3.316-1.059 3.316-2.362 0-1.141-.08-5.052-.08-9.127-13.59 2.934-16.42-5.867-16.42-5.867-2.184-5.704-5.42-7.17-5.42-7.17-4.448-3.015.324-3.015.324-3.015 4.934.326 7.523 5.052 7.523 5.052 4.367 7.496 11.404 5.378 14.235 4.074.404-3.178 1.699-5.378 3.074-6.6-10.839-1.141-22.243-5.378-22.243-24.283 0-5.378 1.94-9.778 5.014-13.2-.485-1.222-2.184-6.275.486-13.038 0 0 4.125-1.304 13.426 5.052a46.97 46.97 0 0 1 12.214-1.63c4.125 0 8.33.571 12.213 1.63 9.302-6.356 13.427-5.052 13.427-5.052 2.67 6.763.97 11.816.485 13.038 3.155 3.422 5.015 7.822 5.015 13.2 0 18.905-11.404 23.06-22.324 24.283 1.78 1.548 3.316 4.481 3.316 9.126 0 6.6-.08 11.897-.08 13.526 0 1.304.89 2.853 3.316 2.364 19.412-6.52 33.405-24.935 33.405-46.691C97.707 22 75.788 0 48.854 0z"/></svg>
+        <span>GitHub</span>
+      </a>
+      <a class="start" href="https://github.com/imagine-art/CreativeWorkshop-for-Agents#get-started">Get started
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 19 19 5M6 5h13v13"/></svg>
+      </a>
+      <button type="button" class="menu" popovertarget="navigation" aria-label="Navigation menu">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18M3 12h18M3 19h18"/></svg>
+      </button>
+    </div>
   </header>
 
   <main>
     <section class="hero" id="hero">
-      <img class="mark" src="assets/mark.svg" alt="" width="84" height="84">
-      <h1>200+ creative tools.<br><span>One search.</span></h1>
-      <p class="lead">Say what you want to do. Find the utility that does it.</p>
+      <div class="hero-content">
+        <img loading="lazy" class="photos" src="assets/photos.webp" alt="" width="205" height="256">
+        <img loading="lazy" class="clapper" src="assets/clapper.webp" alt="" width="230" height="256">
+        <h1>Creative tools for AI agents</h1>
+        <p class="lead"><span id="total">Free</span> open-source tools that run <span class="device">on your computer.</span><span class="local">locally.</span></p>
 
-      <form class="search" role="search" action="./">
-        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
-        <label class="sr-only" for="q">Search utilities</label>
-        <input id="q" name="q" maxlength="140" type="search" autocomplete="off" spellcheck="false" placeholder="Search tools or tasks">
-        <kbd aria-hidden="true">/</kbd>
-      </form>
+        <form class="search" role="search" action="./">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.75" cy="10.75" r="7.75"/><path d="m16.5 16.5 5 5"/></svg>
+          <label class="sr-only" for="q">Search tools or describe a task</label>
+          <input id="q" name="q" maxlength="140" type="search" autocomplete="off" spellcheck="false"
+                 placeholder="Search tools or tasks…" aria-keyshortcuts="/">
+          <kbd aria-hidden="true">/</kbd>
+          <button type="submit" aria-label="Search"><span>Search</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
+          </button>
+        </form>
 
-      <div class="examples" id="examples" role="group" aria-label="Example searches"></div>
-
-      <div class="task-browse" id="task-browse" role="group" aria-label="Browse by task">
-        <p class="task-browse-label">Or browse by what you want to do</p>
-        <div class="task-grid" id="task-grid"></div>
+        <div class="examples" id="examples" role="group" aria-label="Example searches" hidden>
+          <span>Try</span>
+          <button type="button">Remove background</button>
+          <button type="button">Video to GIF</button>
+          <button type="button">PNG to JPG</button>
+          <button type="button">Clean up audio</button>
+        </div>
+        <div id="stats" role="status"><noscript>Search needs JavaScript. <a href="reference.html">Browse all tools</a></noscript></div>
       </div>
-
-      <p class="stats" id="stats" role="status">Want the full list? <a href="reference.html">Browse all tools</a>.</p>
     </section>
 
-    <section class="results-wrap" id="results-wrap" tabindex="-1" aria-label="Search results" hidden>
-      <div class="filters">
+    <div class="library">
+      <div class="toolbar" id="toolbar" hidden>
+        <div id="domains" class="categories" role="group" aria-label="Media type">
+          <div id="primary-domains"></div>
+          <button type="button" id="extra-toggle" popovertarget="extra-domains" hidden>
+            <span>More</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+          </button>
+          <div id="extra-domains" popover role="group" aria-label="More media types"></div>
+        </div>
+        <button type="button" class="more-media" popovertarget="media-picker">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="4" cy="12" r="1.15"/><circle cx="12" cy="12" r="1.15"/><circle cx="20" cy="12" r="1.15"/></svg>
+          More
+        </button>
+        <button type="button" id="filter-toggle" aria-expanded="false" aria-controls="filters">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></svg>
+          Filters
+        </button>
+      </div>
+      <div class="filters" id="filters" hidden>
         <div class="compact">
           <select id="task" aria-label="Task"></select>
           <select id="domain" aria-label="Media type"></select>
         </div>
-        <div class="filter-row filter-row-top">
-          <div class="filter-group">
-            <span class="filter-label">Task</span>
-            <div class="chips" role="group" id="tasks" aria-label="Filter by task"></div>
-          </div>
-          <div class="segmented" role="group" id="status" aria-label="Filter by status">
-            <button type="button" data-status="all">All</button>
-            <button type="button" data-status="working">Works now</button>
-            <button type="button" data-status="coming">Coming</button>
-          </div>
-        </div>
-        <div class="filter-row" id="domain-row">
-          <div class="filter-group">
-            <span class="filter-label">Type</span>
-            <div class="chips" role="group" id="domains" aria-label="Filter by media type"></div>
-          </div>
+        <div class="chips" role="group" id="tasks" aria-label="Filter by task"></div>
+        <div class="segmented" role="group" id="status" aria-label="Filter by status">
+          <button type="button" data-status="all">All</button>
+          <button type="button" data-status="working">Works now</button>
+          <button type="button" data-status="coming">Coming</button>
         </div>
       </div>
-      <div class="count-row">
-        <p class="count" id="count" aria-live="polite"></p>
-        <button type="button" class="clear-btn" id="clear-filters">Reset</button>
-      </div>
-      <ol class="results" id="results"></ol>
-      <button type="button" id="more" hidden>Show more</button>
-    </section>
+
+      <section id="featured">
+        <div class="section-heading">
+          <h2>Featured tools</h2>
+          <a class="view-all" id="browse" href="reference.html">View all tools
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
+          </a>
+        </div>
+        <div class="features">
+          <a href="jobs/remove-image-background.html">
+            <div class="preview cutout" aria-hidden="true">
+              <svg width="0" height="0">
+                <filter id="yellow-key" color-interpolation-filters="sRGB">
+                  <feColorMatrix values="1 0 0 0 0  0 1 0 0 0  0 0 1 0 0  0 -7 3 0 4.2"/>
+                </filter>
+              </svg>
+              <img src="assets/portrait.webp" alt="" width="720" height="357">
+            </div>
+            <h3>Remove background</h3>
+            <p>Save the cutout as a transparent PNG.</p>
+          </a>
+          <a href="jobs/convert-video-to-gif.html">
+            <div class="preview motion" aria-hidden="true">
+              <img src="assets/surf.webp" alt="" width="720" height="357">
+              <span>GIF</span>
+            </div>
+            <h3>Video to GIF</h3>
+            <p>Turn a clip into a looping GIF.</p>
+          </a>
+          <a href="jobs/remove-background-noise-from-audio.html">
+            <div class="preview sound" aria-hidden="true">
+              <img src="assets/headphones.webp" alt="" width="720" height="357">
+            </div>
+            <h3>Remove audio noise</h3>
+            <p>Reduce hiss in a recording.</p>
+          </a>
+          <a href="jobs/get-color-palette-from-image.html">
+            <div class="preview palette" aria-hidden="true">
+              <img src="assets/poppy.webp" alt="" width="720" height="357">
+              <span></span>
+            </div>
+            <h3>Extract color palette</h3>
+            <p>Get hex codes from a photo.</p>
+          </a>
+        </div>
+      </section>
+
+      <section id="task-browse" hidden>
+        <div class="section-heading">
+          <h2>Browse by task</h2>
+          <a class="view-all" id="browse-working" href="?status=working">Available now</a>
+        </div>
+        <div class="task-grid" id="task-grid"></div>
+      </section>
+
+      <section class="about" id="creativeworkshop" aria-labelledby="about-title">
+        <div>
+          <h2 id="about-title">What is CreativeWorkshop?</h2>
+          <p>CreativeWorkshop is a free, open-source toolkit that lets AI agents edit files on your computer.
+            Ask Claude Code or Codex to <a href="jobs/add-subtitles-to-video.html">add subtitles to a video</a>
+            or <a href="jobs/compress-pdf.html">shrink a PDF</a> for email.</p>
+          <a class="view-all" href="jobs/">Browse all guides</a>
+        </div>
+        <div class="answers">
+          <h3>How do I get started?</h3>
+          <p>Choose <strong>Get started</strong> and paste the prompt into an agent that can run local commands.
+            For Claude Desktop, follow the <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/interfaces/interface-mcp/README.md">MCP setup guide</a>.</p>
+          <h3>Where do my files go?</h3>
+          <p>The tools process files on your computer. You’ll need internet access for setup and the first time you use each tool.
+            If you use a cloud assistant, check what it shares before you attach a file.</p>
+          <h3>Do I need an AI agent?</h3>
+          <p>No. You can run the tools directly on macOS, Windows or Linux.
+            Follow the <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents#from-the-command-line">command line instructions</a>,
+            then pick a tool in the <a href="reference.html">reference</a> to see its settings.</p>
+        </div>
+      </section>
+
+      <section id="results-wrap" tabindex="-1" aria-label="Search results" hidden>
+        <div class="count-row">
+          <p id="count" aria-live="polite"></p>
+          <button type="button" id="clear-filters">Reset</button>
+        </div>
+        <ol class="results" id="results"></ol>
+        <button type="button" id="more" hidden>Show more</button>
+      </section>
+    </div>
   </main>
 
+  <template id="result-card">
+    <li>
+      <details class="result">
+        <summary>
+          <span class="row">
+            <span class="title"></span>
+            <span class="badge"></span>
+            <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 6 4 4 4-4"/></svg>
+          </span>
+          <span class="summary"></span>
+          <span class="meta"><code></code><span class="io"></span><span class="pill-tag" hidden>recipe</span></span>
+        </summary>
+        <div class="detail"></div>
+      </details>
+    </li>
+  </template>
+
+  <div id="media-picker" popover role="dialog" aria-labelledby="media-heading">
+    <div class="section-heading">
+      <h2 id="media-heading">Browse by media</h2>
+      <button popovertarget="media-picker" popovertargetaction="hide" aria-label="Close media types">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+      </button>
+    </div>
+    <div id="media-list"></div>
+  </div>
+
   <footer>
-    <p>Open source by <a href="https://www.imagine.art">Imagine Art</a> · built on the work of
-      <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/PIONEERS.md">the pioneers</a> ·
-      <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/LICENSE">Apache-2.0</a></p>
+    <p>Open source by <a href="https://www.imagine.art">Imagine Art</a></p>
     <nav aria-label="Resources">
-      <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents#for-developers-and-ai-agent-power-users">Quickstart</a>
-      <a href="jobs/">Common jobs</a>
-      <a href="reference.html">All tools</a>
+      <a href="jobs/">Guides</a>
       <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/interfaces/interface-mcp/README.md">MCP setup</a>
-      <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/CONTRIBUTING.md">Contribute</a>
+      <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/PIONEERS.md">Credits</a>
+      <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/LICENSE">Apache 2.0</a>
     </nav>
   </footer>
+
+  <dialog id="setup" aria-labelledby="setup-title">
+    <form method="dialog">
+      <button aria-label="Close setup"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+    </form>
+    <h2 id="setup-title">Get started</h2>
+    <p>Copy this prompt into Claude Code, Codex or another assistant that can run commands on your computer.</p>
+    <div class="setup-prompt">
+      <p>Set up https://github.com/imagine-art/CreativeWorkshop-for-Agents using its AGENTS.md. Turn the sample photo at examples/landscape.png into a square profile picture. Save a copy and show me how it looks.</p>
+      <button class="copy" type="button" aria-live="polite">Copy prompt</button>
+    </div>
+    <p>Stay online during setup and the first time you use each tool.</p>
+    <nav aria-label="Other setup options">
+      <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/interfaces/interface-mcp/README.md">MCP setup</a>
+      <a href="https://github.com/imagine-art/CreativeWorkshop-for-Agents#from-the-command-line">Command line setup</a>
+    </nav>
+  </dialog>
 
   <script src="search.js"></script>
   <script src="app.js"></script>

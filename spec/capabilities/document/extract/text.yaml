@@ -13,5 +13,5 @@ settings:
   pages:
     type: string
     default: ''
-    description: optional 1-based page list like 1 or 1-3 (blank extracts all pages)
+    description: optional pages or ranges like 1, 1-3, 4-, odd or l for the last (blank extracts all pages)
 deterministic: true

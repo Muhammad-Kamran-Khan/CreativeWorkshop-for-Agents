@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 
 import openpyxl
 import openpyxl.chart
@@ -54,6 +55,62 @@ class TestMarkitdownAdapter(unittest.TestCase):
             self.convert(self.xlsx, "csv", "Missing")
         self.assertIn("Private", adapter._extract_markdown(self.xlsx))
 
+    def test_formulas_nobody_calculated_are_not_taken_for_empty_cells(self):
+        path = os.path.join(self.tmp.name, "formulas.xlsx")
+        wb = openpyxl.Workbook()
+        wb.active.append(["Item", "Total"])
+        wb.active.append(["Tea", "=2*3"])
+        wb.active.append(["Sum", "=SUM(B2:B2)"])
+        wb.active.append(["None", None])
+        wb.save(path)
+
+        def rows():
+            with open(self.convert(path, "csv"), encoding="utf-8", newline="") as f:
+                return list(csv.reader(f))
+
+        self.assertEqual(rows(), [["Item", "Total"], ["Tea", "=2*3"], ["Sum", "=SUM(B2:B2)"], ["None", ""]])
+        self.assertIn("| Sum | =SUM(B2:B2) |", adapter._extract_markdown(path))
+
+        # as Excel writes them: with a result, and marked as text when that is empty
+        with zipfile.ZipFile(path) as source:
+            files = {name: source.read(name) for name in source.namelist()}
+        sheet = files["xl/worksheets/sheet1.xml"].decode()
+        self.assertEqual(sheet.count("</f><v"), 2)
+        sheet = sheet.replace('<c r="B3"', '<c r="B3" t="str"').replace("<f>2*3</f><v></v>", "<f>2*3</f><v>6</v>").replace("<f>2*3</f><v />", "<f>2*3</f><v>6</v>")
+        with zipfile.ZipFile(path, "w") as target:
+            for name, data in files.items():
+                target.writestr(name, sheet if name == "xl/worksheets/sheet1.xml" else data)
+        self.assertEqual(rows(), [["Item", "Total"], ["Tea", "6"], ["Sum", ""], ["None", ""]])
+
+        # Row and cell references can be omitted, and a text formula can lack its value element.
+        sheet = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+                 '<row><c><f>1+1</f><v/></c><c r="C1" t="str"><f>"tea"</f></c>'
+                 '<c t="str"><f>""</f><v/></c><c><v>5</v></c></row>'
+                 '<row><c><f>2+2</f></c></row></sheetData></worksheet>')
+        with zipfile.ZipFile(path, "w") as target:
+            for name, data in files.items():
+                target.writestr(name, sheet if name == "xl/worksheets/sheet1.xml" else data)
+        self.assertEqual(rows(), [["=1+1", "", '="tea"', "", "5"], ["=2+2", "", "", "", ""]])
+        self.assertIn('="tea"', adapter._extract_markdown(path))
+
+        # groups that share a formula, and formulas that openpyxl refuses
+        for cells, expected in (('<c r="A1"><f t="shared" ref="A1:A2" si="0">B1+1</f></c>|<c r="A2"><f t="shared" si="0"/></c>', ["=B1+1", "=B2+1"]),
+                                ('<c r="A1"><f t="shared" ref="A1:A2" si="0">"abc</f></c>|<c r="A2"><f t="shared" si="0"/></c>', ['="abc', '="abc']),
+                                ('<c r="B2"><f t="shared" ref="A1:B2" si="0">A1+1</f><v>1</v></c>|<c r="A1"><f t="shared" si="0"/></c>', None),
+                                ('<c r="A1"><f t="shared" ref="A1:A2" si="0">A0+1</f><v>1</v></c>|<c r="A2"><f>1+1</f></c>', ["1", "=1+1"]),
+                                ('<c r="A1"><f t="dataTable" r1="B1"/></c>|<c r="A2"><f/></c><c r="B2"><v>3</v></c>', None)):
+            sheet = ('<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1">'
+                     + cells.replace("|", '</row><row r="2">') + "</row></sheetData></worksheet>")
+            with zipfile.ZipFile(path, "w") as target:
+                for name, data in files.items():
+                    target.writestr(name, sheet if name == "xl/worksheets/sheet1.xml" else data)
+            with self.subTest(cells=cells):
+                got = rows()
+                if expected:
+                    self.assertEqual([row[0] for row in got], expected)
+                else:
+                    self.assertTrue(got)
+
     def test_reads_cells_outside_a_stale_sheet_size(self):
         path = os.path.join(self.tmp.name, "stale.xlsx")
         with zipfile.ZipFile(self.xlsx) as source, zipfile.ZipFile(path, "w") as target:
@@ -65,6 +122,15 @@ class TestMarkitdownAdapter(unittest.TestCase):
         _, rows = adapter._load_tabular(path)
         self.assertEqual(rows, [["Name", "Cost"], ["Banner", 25], ["Icon", 5]])
         self.assertIn("| Banner | 25 |", adapter._extract_markdown(path))
+
+    def test_markdown_keeps_its_letters_in_any_encoding(self):
+        text = "# Caf\u00e9 \u2013 men\u00fc\n"
+        path = os.path.join(self.tmp.name, "menu.md")
+        for encoding in ("utf-8", "utf-8-sig", "utf-16", "cp1252"):
+            with self.subTest(encoding):
+                with open(path, "wb") as f:
+                    f.write(text.replace("\n", "\r\n").encode(encoding))
+                self.assertEqual(adapter._extract_markdown(path), text)
 
     def test_tabular_conversion_does_not_change_or_drop_cells(self):
         path = os.path.join(self.tmp.name, "table.csv")
@@ -172,6 +238,21 @@ class TestMarkitdownAdapter(unittest.TestCase):
         with open(self.convert(path, to), encoding="utf-8", newline="") as f:
             return f.read()
 
+    def test_long_durations_look_like_they_do_in_the_sheet(self):
+        hour = datetime.timedelta(hours=1)
+        path = os.path.join(self.tmp.name, "hours.xlsx")
+        wb = openpyxl.Workbook()
+        for row in (["task", "time"], ["edit", 30 * hour], ["review", hour / 2], ["cut", datetime.timedelta(milliseconds=1500)]):
+            wb.active.append(row)
+        wb.save(path)
+        self.assertEqual(self.text(path, "csv"),
+                         "task,time\r\nedit,30:00:00\r\nreview,0:30:00\r\ncut,0:00:01.500\r\n")
+        self.assertEqual(json.loads(self.text(path, "json"))["rows"][0]["time"], "30:00:00")
+        self.assertIn("| edit | 30:00:00 |", self.text(path, "md"))
+        self.assertIn("edit\t30:00:00", self.text(path, "txt"))
+        self.assertEqual(adapter._load_tabular(self.convert(path, "xlsx"))[1][1], ["edit", 30 * hour])
+        self.assertEqual(adapter._shown(-hour), "-1:00:00")
+
     def test_reads_a_csv_whatever_separates_its_columns(self):
         want = [["Name", "Price"], ["Caf\u00e9", "1,50"], ["Tea", "2,00"]]
         plain = "Name;Price\r\nCaf\u00e9;1,50\r\nTea;2,00\r\n"
@@ -189,6 +270,14 @@ class TestMarkitdownAdapter(unittest.TestCase):
                 self.assertIn("| Tea | 2,00 |", self.text(path, "md"))
                 self.assertIn("| Tea | 2,00 |", adapter._extract_markdown(path))
                 self.assertEqual(adapter._load_tabular(self.convert(path, "xlsx"))[1], want)
+
+    def test_a_csv_cell_can_hold_a_long_text(self):
+        article = "word " * 40000
+        path = self.csv(f'title,body\nA,"{article}"\n')
+        self.assertEqual(json.loads(self.text(path, "json"))["rows"], [{"title": "A", "body": article}])
+        self.assertIn(article, adapter._extract_markdown(path))
+        with self.assertRaisesRegex(ValueError, "Cell B2 exceeds the XLSX limit"):
+            self.convert(path, "xlsx")
 
     def test_other_separators_inside_the_text_do_not_split_it(self):
         for data, want in (
@@ -243,6 +332,76 @@ class TestMarkitdownAdapter(unittest.TestCase):
         self.assertIn("|  | 2026-01-02 |", self.text(path, "md"))
         copied = openpyxl.load_workbook(self.convert(path, "xlsx")).active
         self.assertEqual([copied.cell(row, 2).value for row in range(1, len(cases) + 1)], [value for _, value, _ in cases])
+
+    def read_pdf(self, *lines):
+        """Read a page with lines, each as (x, y, letters from left to right).
+
+        A letter can be a pair, of the name that the font has for its shape and a note that says which letter it is.
+        """
+        codes, draw = {}, []
+        for x, y, line in lines:
+            draw.append(f"BT /F1 10 Tf {x} {y} Td")
+            for letter in line:
+                name, note = letter if isinstance(letter, tuple) else (letter, "")
+                show = f"<{codes.setdefault(name, len(codes) + 65):02x}> Tj"
+                draw.append(f"/Span<</ActualText<FEFF{ord(note):04X}>>>BDC {show} EMC" if note else show)
+            draw.append("ET")
+        names = "\n".join(f"<{code:02x}> <{ord(name):04x}>" for name, code in codes.items())
+        letters = ("/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n"
+                   "1 begincodespacerange <00> <ff> endcodespacerange\n"
+                   f"{len(codes)} beginbfchar\n{names}\nendbfchar\nendcmap end end")
+        content = "\n".join(draw)
+        objects = [
+            "<</Type/Catalog/Pages 2 0 R>>", "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 400]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>",
+            f"<</Length {len(content)}>>stream\n{content}\nendstream",
+            "<</Type/Font/Subtype/Type1/BaseFont/Letters/FirstChar 0/LastChar 255"
+            f"/Widths[{'600 ' * 256}]/ToUnicode 6 0 R>>",
+            f"<</Length {len(letters)}>>stream\n{letters}\nendstream"]
+        path = os.path.join(self.tmp.name, "letters.pdf")
+        with open(path, "w", encoding="ascii", newline="\n") as f:
+            f.write("%PDF-1.7\n" + "".join(f"{n} 0 obj\n{body}\nendobj\n" for n, body in enumerate(objects, 1))
+                    + "trailer\n<</Root 1 0 R/Size 7>>\n%%EOF")
+        return [line for line in self.text(path, "md").splitlines() if line.strip()]
+
+    def test_reads_arabic_urdu_and_hebrew_pdfs_from_the_right(self):
+        for shown, read in (
+            ("یلع دمحم", "محمد علی"),
+            ("2024 رہش", "شہر 2024"),
+            ("%12.5 ناخ Office 15 دمحم", "محمد Office 15 خان 12.5%"),
+            ("Word (2019) םלוע םולש", "שלום עולם Word (2019)"),
+            ("(250) םולש", "שלום (250)"),
+            ("ﯽﻠﻋ", "علی"),
+            ("The word יל is short.", "The word לי is short."),
+        ):
+            with self.subTest(read=read):
+                self.assertEqual(self.read_pdf((40, 200, shown)), [read])
+
+    def test_uses_the_notes_about_letters_that_a_font_puts_together(self):
+        self.assertEqual(self.read_pdf((40, 200, ["د", "م", "ح", ("\x01", "م")])), ["محمد"])
+
+    def test_letters_drawn_twice_to_look_bold_are_read_once(self):
+        self.assertEqual(self.read_pdf((40, 200, "ناخ 11"), (40.3, 200, "ناخ 11")), ["11 خان"])
+        self.assertEqual(self.read_pdf((40, 200, "ةغللا"), (41, 199, "ةغللا")), ["اللغة"])
+
+    def test_columns_that_are_not_level_stay_apart(self):
+        lines = [(x, 300 - lower - 12 * i, line) for x, lower, line in ((40, 0, "The first"), (150, 4, "The second"),
+                                                                        (270, 8, "ניצ םולש")) for i in range(5)]
+        self.assertCountEqual(self.read_pdf(*lines), ["The first", "The second", "שלום צינ"] * 5)
+
+    def test_a_page_that_cannot_be_read_again_keeps_its_text(self):
+        with mock.patch.object(adapter, "_pages_of_letters", side_effect=IndexError("broken page box")):
+            self.assertEqual("".join(self.read_pdf((40, 200, "םולש"))), "םולש")
+
+    def test_reads_right_to_left_columns_and_tables_from_the_right(self):
+        words = ["ناخ دمحم"] * 3
+        columns = [(200, 200 - 12 * i, line + " 1") for i, line in enumerate(words)] + [
+            (40, 200 - 12 * i, line + " 2") for i, line in enumerate(words)]
+        self.assertEqual(self.read_pdf(*columns), ["1 محمد خان"] * 3 + ["2 محمد خان"] * 3)
+        cells = ((40, "ج"), (140, "ب"), (240, "ا"))
+        rows = [(x, 200 - 20 * i, f"{i}{letter}") for i in range(3) for x, letter in cells]
+        table = self.read_pdf(*rows)
+        self.assertEqual([cell.strip() for cell in table[0].strip("|").split("|")], ["ا0", "ب0", "ج0"])
 
     def test_reads_utf16_html_without_a_byte_order_mark(self):
         path = os.path.join(self.tmp.name, "wide.html")

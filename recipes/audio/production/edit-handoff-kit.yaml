@@ -1,0 +1,17 @@
+recipe: audio.production.edit-handoff-kit
+version: 1.0.0
+summary: "Prepare an audio recording for editing and speech analysis with a 48 kHz WAV, 16 kHz mono WAV, listening MP3 and waveform."
+inputs: { recording: Audio }
+outputs:
+  edit-wav: { type: Audio, from: $edit }
+  speech-wav: { type: Audio, from: $speech }
+  listening-copy: { type: Audio, from: $preview }
+  waveform: { type: Image, from: $waveform }
+steps:
+  edit-rate: { use: audio.format.resample, in: $inputs.recording, with: {"sample_rate":48000} }
+  edit: { use: audio.format.convert, in: $edit-rate, with: {"format":"wav"} }
+  mono: { use: audio.format.channels, in: $inputs.recording, with: {"channels":1} }
+  speech-rate: { use: audio.format.resample, in: $mono, with: {"sample_rate":16000} }
+  speech: { use: audio.format.convert, in: $speech-rate, with: {"format":"wav"} }
+  preview: { use: audio.format.convert, in: $inputs.recording, with: {"format":"mp3","bitrate":"192k"} }
+  waveform: { use: audio.analyze.waveform, in: $inputs.recording, with: {"width":1200,"height":240} }

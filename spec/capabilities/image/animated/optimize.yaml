@@ -1,11 +1,12 @@
 capability: image.animated.optimize
 version: 1.0.0
-summary: Reduce the file size of an animated GIF by optimizing its palette and frames.
+summary: Reduce the file size of an animated GIF by optimizing its palette and frames, optionally targeting a maximum size in kilobytes.
 inputs:
   image: { type: Image, primary: true }
 outputs:
   image: { type: Image, primary: true }
 settings:
-  quality:  { type: integer, minimum: 1, maximum: 100, default: 80, description: "GIF optimization quality (1 smallest, 100 highest)" }
-  lossless: { type: boolean, default: false, description: "use lossless GIF optimization when true" }
+  quality:     { type: integer, minimum: 1, maximum: 100, default: 80, description: "GIF optimization quality (1 smallest, 100 highest)" }
+  lossless:    { type: boolean, default: false, description: "use lossless GIF optimization when true" }
+  max_size_kb: { type: integer, minimum: 0, maximum: 100000, default: 0, description: "optional target maximum output size in kilobytes (0 disables); tries lossless first, then picks the highest quality under budget" }
 deterministic: true

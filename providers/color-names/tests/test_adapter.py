@@ -52,6 +52,16 @@ class ColorNamesTests(unittest.TestCase):
         }})[0]
         self.assertIn("result", res)
 
+    def test_json_written_by_powershell_is_read(self):
+        inp = os.path.join(self.tmp, "color.json")
+        with open(inp, "w", encoding="utf-16") as f:
+            f.write('"#ff0000"\n')
+        res = self.call({"method": "invoke", "params": {
+            "capability": "color.convert.name@1", "settings": {},
+            "inputs": {"color": {"path": inp, "format": "json"}}, "output_dir": self.tmp,
+        }})[0]
+        self.assertIn("result", res, res)
+
     def test_perceptual_match_outside_nearest_rgb_colors(self):
         self.assertEqual(self.lookup("#2988ba")["closest_hex"], "#0087bd")
 

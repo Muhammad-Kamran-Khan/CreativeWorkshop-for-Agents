@@ -3,7 +3,9 @@ import difflib
 import errno
 import glob
 import json
+import math
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -21,7 +23,8 @@ HELP = """{b}cw{r} · CreativeWorkshop
 
 {d}you never need to know which tool does the work. if you're curious:{r}
   --explain        show which tool did each step, its version and license
-  -o path          a named file is replaced. Recipes that make several files take a folder.
+  -o path          a named file is replaced, and its ending picks the format when the block has a choice.
+                    Recipes that make several files take a folder.
                     Generated names are numbered on conflicts.
   --setting=value  for a value that begins with a dash; --port file.srt passes an extra input
   {b}add{r} <tool>       prepare a tool's environment ahead of time
@@ -115,7 +118,13 @@ class CLI:
         if b["settings"]:
             print(f"\n  {c['b']}settings{c['r']}")
             for name, rule in b["settings"].items():
-                bounds = f"{rule['minimum']}–{rule['maximum']}" if "minimum" in rule else ", ".join(map(str, rule.get("enum", [])))
+                bounds = ", ".join(map(str, rule.get("enum", [])))
+                if "minimum" in rule and "maximum" in rule:
+                    bounds = f"{rule['minimum']}–{rule['maximum']}"
+                elif "minimum" in rule:
+                    bounds = f"at least {rule['minimum']}"
+                elif "maximum" in rule:
+                    bounds = f"at most {rule['maximum']}"
                 default = f"default {rule['default']}" if "default" in rule else "optional"
                 print(f"    {name:<9} {c['cy']}{rule.get('type', ''):<8}{c['r']} {bounds:<24} {c['d']}{default:<14} {rule.get('description', '')}{c['r']}")
         providers = [i for i in b["implementations"] if i["kind"] == "provider"]
@@ -150,10 +159,18 @@ class CLI:
         example.update({n: r["default"] for n, r in b["settings"].items() if "default" in r})
         print(f"\n  {c['d']}in a chain:{c['r']}  - {short}{': ' + json.dumps(example) if example else ''}")
 
+    def _output_settings(self, target, options):
+        settings, output = options.get("settings"), options.get("output")
+        if output and not _is_folder(output):
+            block = self.registry.block(target)
+            if block:
+                return _format_from_name(block, settings, output)
+        return settings
+
     def cmd_plan(self, words, options):
         target, files = self._target(words)
         explain = options.get("explain")
-        plan = self.pipeline.plan(target, files, options.get("settings"), _constraints(options))
+        plan = self.pipeline.plan(target, files, self._output_settings(target, options), _constraints(options))
         c = self.c
         print(f"{c['b']}{plan['recipe']}{c['r']}  {c['cy']}{plan['input']} → {plan['output']}{c['r']}"
               f"  {c['d']}{_plural(plan['files'], 'file')}{c['r']}")
@@ -186,23 +203,31 @@ class CLI:
             tool = f"  {c['d']}· {step['provider']} {step['upstream_version']}{c['r']}" if options.get("explain") else ""
             print(f" {c['g']}✓{c['r']} {step['index']:>2}  {name:<32} "
                   f"{c['d']}{self._changed(step):<24}{c['r']} {timing:>6}{tool}")
+            for warning in step.get("warnings", []):
+                print(f"    {c['y']}Warning{c['r']}: {warning}")
 
         output = options.get("output")
+        settings = self._output_settings(target, options)
         if output and self.registry.type_for_file(output) and not os.path.isdir(output):
-            made = self.pipeline.plan(target, files, options.get("settings"), _constraints(options))["outputs"]
+            made = self.pipeline.plan(target, files, settings, _constraints(options))["outputs"]
             count = len(made) * len(files)
             if count > 1:
                 names = f": {', '.join(made)}" if len(made) > 1 else ""
                 per = f" from {len(files)} inputs" if len(files) > 1 else ""
                 raise _error("output.needs-folder", f"{target} makes {count} files{per}{names}",
                              f"give a folder: -o {os.path.splitext(output)[0]}/")
-        results = self.pipeline.run(target, files, options.get("settings"), on_step, _constraints(options))
+        results = self.pipeline.run(target, files, settings, on_step, _constraints(options))
+        if output and len(results) == 1 and len(results[0]["outputs"]) == 1 and not _is_folder(output):
+            self._check_name(results[0]["output"], target, output)
         try:
             written = [path for r in results for path in self._write_all(r, target, output, len(results))]
         except OSError as exc:
             raise _error("output.write-failed", str(exc), "choose a writable output path with -o")
         for path in written:
             print(f"{c['g']}→{c['r']} {path}")
+        for result in results:
+            for warning in result.get("warnings", []):
+                print(f"{c['y']}!{c['r']} {os.path.basename(result['input'])}: {warning}")
         print(f"{c['d']}done in {time.monotonic() - started:.2f}s · {_plural(counts['steps'], 'step')} · {counts['cached']} cached{c['r']}")
 
     def cmd_inspect(self, words, options):
@@ -252,6 +277,20 @@ class CLI:
             files = [path for word in files for path in _expand(word)]
         return words[0], files
 
+    def _check_name(self, ref, target, output):
+        """A PNG saved as photo.webp opens in some programs and fails in others, so refuse before writing."""
+        ending, made = _ending(output), ref["format"]
+        kind = self.registry.type_for_file(output)
+        if not kind or _same_format(ending, made):
+            return
+        if ending == "txt" and made in {"json", "csv", "md", "srt", "vtt", "ass", "html", "xml", "yaml", "text"}:
+            return
+        if made == "json" and ending in {"palette", "rig", "lottie"} and kind == ref["type"]:
+            return
+        ext = "jpg" if made == "jpeg" else made
+        raise _error("output.wrong-format", f"{target} made a {made} file, but {output} is named as {ending}",
+                     f"use -o {os.path.splitext(output)[0]}.{ext}, then convert that file if you need {ending}")
+
     def _write_all(self, result, target, output, count):
         """One output keeps the recipe's name; several go to a folder, each named after its output."""
         if len(result["outputs"]) == 1:
@@ -261,7 +300,7 @@ class CLI:
 
     def _write(self, ref, source, target, output, count):
         stem = os.path.splitext(os.path.basename(source))[0]
-        if output and count == 1 and not output.endswith((os.sep, "/")) and not os.path.isdir(output):
+        if output and count == 1 and not _is_folder(output):
             target_path = _resolve_output_target(output)
             parent = os.path.dirname(os.path.realpath(target_path))  # realpath, not abspath: resolve symlinked dirs before collapsing ..
             os.makedirs(parent, exist_ok=True)
@@ -365,13 +404,70 @@ def _parse(args, registry):
             i += 1
     block = registry.block(words[0]) if words and settings else None
     for name, value in settings.items():
-        if block and name not in block["inputs"] and block["settings"].get(name, {}).get("type") != "string":
-            try:
-                settings[name] = yaml.safe_load(value)
-            except yaml.YAMLError:
-                raise _error("setting.invalid", f"invalid value for {name}", "check the setting with cw describe")
+        if not block or name in block["inputs"]:
+            continue
+        spec = block["settings"].get(name, {})
+        try:
+            settings[name] = _parse_cli_setting_value(value, spec.get("type"))
+        except (yaml.YAMLError, ValueError):
+            if spec.get("type") in ("integer", "number"):
+                fix = (f"{name} is {spec['description']}" if spec.get("description")
+                       else f"type one number, for example --{name} {spec.get('default', 1)}")
+                raise _error("setting.invalid", f"{name} takes one number, got {value.strip()!r}", fix)
+            raise _error("setting.invalid", f"invalid value for {name}", "check the setting with cw describe")
     options["settings"] = settings
     return words, options
+
+
+# Endings that name the same format as another one.
+SAME_FORMAT = {"jpg": "jpeg", "tif": "tiff", "apng": "png", "m4v": "mp4", "aif": "aiff",
+               "htm": "html", "markdown": "md", "ssa": "ass", "icm": "icc"}
+
+
+def _is_folder(path):
+    return path.endswith((os.sep, "/")) or os.path.isdir(path)
+
+
+def _ending(path):
+    return os.path.splitext(path)[1].lstrip(".").lower()
+
+
+def _same_format(a, b):
+    # An Ogg container can hold Opus or Vorbis. A .opus filename specifically promises Opus.
+    return (a == "ogg" and b == "opus") or SAME_FORMAT.get(a, a) == SAME_FORMAT.get(b, b)
+
+
+def _format_from_name(block, settings, output):
+    """`-o photo.webp` asks for WebP, so a block with a choice of formats makes that, unless --format says otherwise."""
+    ending = _ending(output)
+    for name in ("format", "to"):
+        choices = block["settings"].get(name, {}).get("enum") or []
+        if not ending or not choices or name in (settings or {}):
+            continue
+        match = ending if ending in choices else next((c for c in choices if _same_format(ending, c)), None)
+        if match:
+            return {**(settings or {}), name: match}
+    return settings
+
+
+# A number as people type it. YAML 1.1 would read 0512 as octal (330) and leave 1e-2 as text.
+NUMBER = re.compile(r"[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?")
+
+
+def _parse_cli_setting_value(value, setting_type):
+    if setting_type == "string":
+        return value
+    if setting_type not in ("number", "integer"):
+        return yaml.safe_load(value)
+    text = value.strip()
+    if not NUMBER.fullmatch(text):
+        raise ValueError(text)
+    if re.fullmatch(r"[-+]?\d+", text):
+        return int(text, 10)
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(text)
+    return int(number) if setting_type == "integer" and number.is_integer() else number
 
 
 def _expand(word):

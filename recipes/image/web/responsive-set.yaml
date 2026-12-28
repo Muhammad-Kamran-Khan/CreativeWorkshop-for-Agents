@@ -1,0 +1,16 @@
+recipe: image.web.responsive-set
+version: 1.0.0
+summary: "Prepare EXIF-oriented responsive WebP versions at widths of 480, 960 and 1440 pixels while keeping the source aspect ratio."
+inputs: { image: Image }
+outputs:
+  small: { type: Image, from: $small }
+  medium: { type: Image, from: $medium }
+  large: { type: Image, from: $large }
+steps:
+  upright: { use: image.geometry.auto-orient, in: $inputs.image }
+  rs: { use: image.geometry.resize, in: $upright, with: {"width":480} }
+  rm: { use: image.geometry.resize, in: $upright, with: {"width":960} }
+  rl: { use: image.geometry.resize, in: $upright, with: {"width":1440} }
+  small: { use: image.format.convert, in: $rs, with: {"format":"webp","quality":85} }
+  medium: { use: image.format.convert, in: $rm, with: {"format":"webp","quality":85} }
+  large: { use: image.format.convert, in: $rl, with: {"format":"webp","quality":85} }

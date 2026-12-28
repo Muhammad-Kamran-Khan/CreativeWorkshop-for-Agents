@@ -1,0 +1,45 @@
+machine: gltfpack
+kind: provider
+implements: provider-protocol@1
+summary: Optimise and compress 3D models with meshoptimizer's gltfpack.
+
+upstream:
+  repo: https://github.com/zeux/meshoptimizer
+  package: github:zeux/meshoptimizer
+  version: "1.3"
+  license: MIT
+  forms: [cli]
+integration: cli
+
+runtime:
+  type: venv
+  python: "3.12"
+  requirements: requirements.txt
+  network: none
+  binary:
+    linux-x86_64:
+      url: https://github.com/zeux/meshoptimizer/releases/download/v1.3/gltfpack-ubuntu.zip
+      sha256: 0666d9dc40d60fe5b9a45f3fc24f8e6ca87112974bd5de9ca57152aa13d06017
+      extract: gltfpack
+      executable: gltfpack
+    darwin-arm64:
+      url: https://github.com/zeux/meshoptimizer/releases/download/v1.3/gltfpack-macos.zip
+      sha256: 1002fe6a437aa005eca541502c27b8d2b184f91f4ad0c6d282e3614a1e35e75a
+      extract: gltfpack
+      executable: gltfpack
+    windows-x86_64:
+      url: https://github.com/zeux/meshoptimizer/releases/download/v1.3/gltfpack-windows.zip
+      sha256: f6e9c09d66af23da3da71b86f0652d2413e81c734e0aecd1cd3d0e6e6e8645c0
+      extract: gltfpack.exe
+      executable: gltfpack.exe
+entry: src/adapter.py
+fusable: false
+
+bindings:
+  - 3d.format.optimize@1
+  - 3d.format.compress@1
+
+version: 0.1.0
+status: experimental
+license: Apache-2.0
+maintainers: []

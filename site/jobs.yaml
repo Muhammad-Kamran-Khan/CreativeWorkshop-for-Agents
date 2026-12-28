@@ -15,9 +15,9 @@ Image:
     title: Remove an image background offline
     description: Cut the subject out of a photo on your own computer. Get a transparent PNG or a plain color behind it, without uploading the picture.
     text: >-
-      This finds the main subject of a photo and makes everything behind it transparent, or fills it with a color you
-      pick. It suits product shots, profile pictures and slides. It looks for one clear subject, so expect rough edges
-      around loose hair, glass and busy backgrounds.
+      Choose a transparent PNG if you want to put the subject on a new background. For a product listing, you
+      can fill the background with a solid color instead. Start with a clear outline and check the edges around
+      hair or glass before you use the cutout.
     say:
       - Remove the background from this photo and keep it transparent.
       - Cut out these product photos and put them on white.
@@ -28,12 +28,10 @@ Image:
 
   - slug: compress-image-to-target-size
     title: Compress an image to a target file size
-    description: Shrink a photo or graphic to fit an upload limit such as 100 KB, without changing its width and height. Keep JPG or PNG, or switch to WebP.
+    description: Shrink a photo or graphic to fit an upload limit such as 100 KB, while keeping the same dimensions. Keep JPG or PNG, or switch to WebP.
     text: >-
-      Name the largest file size you can accept and the picture is compressed until it fits, at the same width and
-      height. Use it for upload forms, email and web pages with a size limit, and pick the WebP tool for TIFF
-      files, which the other one cannot read yet. If the limit is too small for the picture, it stops and tells
-      you, and resizing the picture first will help.
+      If a form rejects photos over 100 KB, set that limit and keep the original width and height. The WebP
+      option also accepts TIFF files. If the image still won’t fit, resize it first and try again.
     say:
       - Get this photo under 100 KB for an upload form.
       - Turn these banners into WebP files of 150 KB or less.
@@ -46,9 +44,9 @@ Image:
     title: Convert PNG to WebP or JPG
     description: Convert images between PNG, JPG, WebP and TIFF without an upload. Choose the format and quality for one picture or a whole folder.
     text: >-
-      This saves a picture as PNG, JPG, WebP or TIFF at the quality you choose. WebP keeps transparency and suits web
-      pages, while JPG opens almost anywhere. JPG cannot store transparency, so clear areas turn white, and iPhone HEIC
-      photos are not supported.
+      Choose WebP to keep a PNG’s transparent background. Choose JPG for a photo you want to share widely. Any
+      clear areas will turn white in the JPG. You can also convert TIFF files, but you’ll need to convert
+      iPhone HEIC photos to a supported format first.
     say:
       - Convert this PNG to WebP.
       - Save all the pictures in this folder as JPG at quality 85.
@@ -60,10 +58,9 @@ Image:
     title: Extract text from an image or screenshot
     description: Copy the words out of a screenshot, sign or photographed page with OCR that runs on your computer. Get plain text or positions as JSON.
     text: >-
-      This reads the printed text in a picture and saves it as plain text, or as JSON with the position and
-      confidence of each line. It saves retyping screenshots, labels and photographed pages. It is meant for clear
-      printed English and Chinese, so accents are dropped, and handwriting or other alphabets often come out
-      wrong.
+      Use OCR to copy printed text from a screenshot or photo. Choose plain text to paste the words into a
+      document, or JSON if you need the location and confidence score for each line. Clear English and Chinese
+      print work best. Check accents and handwriting carefully.
     say:
       - Read the text in this screenshot.
       - Copy the words from this photo of a label into a text file.
@@ -73,12 +70,12 @@ Image:
 
 Video:
   - slug: compress-video
-    title: Compress a video to a smaller file
+    title: Compress a video to MP4
     description: Make a video smaller for email, chat or the web without uploading it. Set the quality and an optional maximum width, and get an MP4.
     text: >-
-      This re-encodes a video as an MP4 with a quality you control, and can reduce the width at the same time. Use it
-      for screen recordings and phone clips that are too big to send. You choose a quality level and not an exact
-      size, and a clip that is already heavily compressed may not get smaller.
+      For a screen recording that’s too large to send, try exporting an MP4 at up to 1280 pixels wide. Check
+      that small text is still readable. The quality setting controls how much detail you keep. The final file
+      size varies, especially if you’ve compressed the clip before.
     say:
       - Make this screen recording small enough to email.
       - Compress this video and limit it to 1280 pixels wide.
@@ -88,11 +85,11 @@ Video:
 
   - slug: convert-video-to-gif
     title: Convert a video to a GIF
-    description: Turn a few seconds of video into a looping GIF, WebP or APNG. Choose the start, the end, the width and the frames per second.
+    description: Turn a few seconds of video into a looping GIF, WebP or APNG. Trim the clip, set its width and choose the frame rate.
     text: >-
-      This turns a clip into a looping GIF, animated WebP or APNG for chats, documents and issue reports. Trim the clip
-      first, because a few seconds is usually enough. GIFs have no sound and few colors, and long or wide ones get
-      large, so try WebP when the file is too big.
+      Trim the video to the moment you want to repeat, then export the trimmed clip as a GIF. For a quick demo,
+      try three seconds at 480 pixels wide. GIFs have no sound and a limited color palette. If the file is too
+      large, try animated WebP.
     say:
       - Turn seconds 5 to 8 of this video into a GIF.
       - Make a looping WebP of this clip, 480 pixels wide.
@@ -106,9 +103,9 @@ Video:
     title: Make a horizontal video vertical (9:16)
     description: Reframe a landscape video to 9:16 for Reels, Shorts and TikTok. Follow faces, crop the center or keep the whole picture over a blur.
     text: >-
-      This turns a wide video into a tall one in one of three ways. It can move the crop to follow people's faces, crop
-      the center, or show the whole picture over a blurred copy of itself. The tracking looks for faces only, so for
-      pets, products or gameplay choose the crop or the blur.
+      Reframe a landscape clip to 9:16 for Reels, Shorts or TikTok. For an interview, let the crop follow the
+      speaker’s face. Face tracking won’t follow a pet or a product, so center the crop or keep the whole shot
+      over a blurred background.
     say:
       - Make this interview vertical and keep the speaker in the frame.
       - Turn this clip into a 9:16 reel without cutting anything off.
@@ -122,9 +119,9 @@ Video:
     title: Add subtitles to a video from an SRT file
     description: Burn captions into the picture or attach them as a track viewers can switch off. Takes SRT and WebVTT files.
     text: >-
-      Start with a video and an SRT or WebVTT caption file. Burn the captions in when they must show everywhere, or add
-      them as a track when viewers should be able to turn them off. Burned-in captions cannot be edited or removed
-      later, and some players and social apps ignore a separate track.
+      If viewers need to switch captions off, add your SRT or WebVTT file as a subtitle track. Some social apps
+      ignore separate tracks. For those, burn the captions into the picture and keep the original video in case
+      you need to change a line later.
     say:
       - Burn these captions into the video with a thick outline.
       - Add this SRT as English subtitles that people can turn off.
@@ -134,12 +131,11 @@ Video:
     related: [transcribe-audio-to-subtitles, make-video-vertical, compress-video]
 
   - slug: extract-audio-from-video
-    title: Extract the audio from a video as MP3
+    title: Extract MP3 audio from a video
     description: Save the sound of a video as MP3, WAV, FLAC, M4A or OGG. A ready-made recipe can also clean it up for a podcast.
     text: >-
-      This saves the soundtrack of a video as its own audio file. It is handy for turning a recorded talk into a podcast
-      or for transcribing an interview. It takes the sound as a whole, so it cannot separate a voice from the music
-      behind it.
+      Save the soundtrack of a recorded talk as an MP3, or use the podcast recipe to clean up the audio as you
+      extract it. You’ll hear the whole mix, including any music behind the speaker.
     say:
       - Save the audio from this video as an MP3.
       - Turn this recorded talk into a clean podcast file.
@@ -151,11 +147,11 @@ Video:
 Audio:
   - slug: remove-background-noise-from-audio
     title: Remove background noise from audio
-    description: Reduce hiss, fan noise and mains hum in a voice recording. Set how strong the cleanup is and get a WAV file.
+    description: Reduce background hiss, fan noise and electrical hum in a voice recording. Adjust the strength and save a WAV file.
     text: >-
-      This turns down steady noise such as hiss, fans and room tone, and a second tool removes the electrical hum from
-      mains power. It works well on voice notes, interviews and lectures. It does not remove changing sounds such as
-      traffic, music or other people talking, and a strong setting can make voices sound hollow.
+      Use noise reduction for steady hiss or a fan in the background. For an electrical buzz, try the hum
+      filter. Listen to a short stretch of speech as you adjust the strength. Too much reduction can make a
+      voice sound hollow, and passing traffic or other voices may still come through.
     say:
       - Clean up the hiss in this voice recording.
       - Remove the 50 Hz hum from this interview.
@@ -168,9 +164,9 @@ Audio:
     title: Transcribe audio to subtitles offline
     description: Turn speech into timed captions with a speech model that runs on your computer. Get WebVTT with word timing, then convert it to SRT.
     text: >-
-      This listens to a recording, detects the language and writes timed captions as a WebVTT file. Use it for video
-      captions, interview notes and making old recordings searchable. The first run downloads a speech model of about
-      800 MB, it does not label who is speaking, and names and jargon need a quick check.
+      CreativeWorkshop can detect the language of a recording and write timed captions to a WebVTT file.
+      Convert that file to SRT if your editor needs it. The first run downloads a speech model of about 800 MB.
+      Check names and technical terms, and add speaker labels yourself.
     say:
       - Write captions for this recording.
       - Transcribe this Spanish interview and give me an SRT file.
@@ -183,9 +179,9 @@ Audio:
     title: Normalize podcast loudness to -16 LUFS
     description: Bring a podcast or voice recording to a standard loudness. Measure it first, then use -16 LUFS or set your own target.
     text: >-
-      This measures how loud a recording is and brings it to a target such as -16 LUFS, a common level for podcasts.
-      The podcast recipe also reduces hum and hiss and shortens silent pauses. Use the plain loudness tool when the
-      timing has to stay the same, for example when the sound belongs to a video.
+      Measure the episode first, then normalize it to a target such as -16 LUFS. The podcast recipe also
+      reduces hum and hiss and shortens pauses. If the recording has to stay in sync with a video, use the
+      loudness control on its own.
     say:
       - Make this podcast episode an even loudness and clean it up.
       - Bring this voice-over to -14 LUFS without changing its length.
@@ -199,9 +195,9 @@ Audio:
     title: Convert M4A, WAV or FLAC audio to MP3
     description: Convert audio between MP3, WAV, FLAC, OGG, Opus and M4A without an upload. Pick the format and the bitrate, for one file or many.
     text: >-
-      This converts a recording or song to MP3, WAV, FLAC, OGG, Opus or M4A. MP3 plays almost anywhere, FLAC keeps full
-      quality in a smaller file than WAV, and Opus suits speech at low bitrates. Turning an MP3 into WAV or FLAC makes
-      the file bigger but does not bring back lost detail.
+      To share a voice recording, try converting the M4A file to an MP3 at 192 kbps. For an archive, FLAC keeps
+      the detail of a WAV file and usually takes up less space. Converting an MP3 back to WAV or FLAC can’t
+      restore detail lost during compression.
     say:
       - Convert this voice memo from M4A to MP3.
       - Turn these WAV files into FLAC.
@@ -214,9 +210,9 @@ PDF:
     title: Compress a PDF offline
     description: Make a PDF smaller for email or upload without sending it to a website. Lower the picture resolution and keep the text sharp and selectable.
     text: >-
-      This shrinks a PDF by lowering the resolution of large pictures and removing unused data. Text stays sharp and
-      selectable, so it suits reports, portfolios and scans that are too big to send. A PDF that is mostly text has
-      little to remove and may stay about the same size.
+      Large photos often account for most of a PDF’s size. Try lowering their resolution to 120 dpi for an
+      email copy. Selectable text stays sharp. If the PDF is mostly text already, you may see little change in
+      file size.
     say:
       - Make this PDF small enough to email.
       - Compress this portfolio and remove the author name from its properties.
@@ -229,9 +225,9 @@ PDF:
     title: Merge PDF files into one
     description: Join several PDFs in the order you choose, without sending them to a website. Add a blank page between them if you like.
     text: >-
-      This joins PDFs into one document in the order you list them. It helps with contracts, applications and invoices
-      that have to be sent as one file. It takes PDFs only, so convert Word files first, and unlock any file that has a
-      password.
+      List the PDFs in the order you want them to appear. For example, put a cover letter first, then your
+      résumé and samples. You can insert blank pages between files. Convert Word documents to PDF first and
+      unlock any password-protected files you’re authorized to edit.
     say:
       - Merge these three PDFs in this order.
       - Combine these invoices with a blank page between them.
@@ -243,9 +239,9 @@ PDF:
     title: Convert a PDF to Word (DOCX)
     description: Turn a PDF into a Word document you can edit, without an upload. Convert the whole file or only the pages you need.
     text: >-
-      This rebuilds the text, pictures and tables of a PDF as a Word document you can edit. It works well for letters,
-      reports and forms with a simple layout. Complex pages may need tidying afterwards, and a scanned page arrives as a
-      picture because there is no text in it to edit.
+      Convert a PDF to DOCX to edit the text and tables in Word. Letters and simple reports usually need the
+      least cleanup. Check columns and page breaks in complex layouts. A scanned page comes through as an
+      image, so use OCR first if you need the words.
     say:
       - Turn this PDF into a Word document I can edit.
       - Convert only the first three pages to DOCX.
@@ -255,11 +251,11 @@ PDF:
 
   - slug: redact-pdf
     title: Redact a PDF permanently
-    description: Remove names, numbers or whole areas from a PDF. The text is deleted from the file, not just covered with a black box.
+    description: Remove names, numbers or selected areas from a PDF. Learn what a text search can miss and how to check a redacted copy before sharing it.
     text: >-
-      This deletes the words or areas you name from a PDF, so the hidden text cannot be copied back out. It also checks
-      form fields, comments, bookmarks and document properties for the same words. It cannot find words inside a scanned
-      picture, and it does not warn you when a word is not found, so open the result and check it before you share it.
+      Choose the words or areas you want to remove. CreativeWorkshop also checks comments, form fields,
+      bookmarks and document properties for matching terms. A text search can miss words in scanned images, and
+      you won’t get a warning for missing matches. Review every page of the copy before sharing it.
     say:
       - Permanently remove this name and account number from the contract.
       - Black out this area on page 2.
@@ -271,9 +267,9 @@ PDF:
     title: Make a scanned PDF searchable with OCR
     description: Add a hidden text layer to a scanned PDF so you can search and copy from it. The OCR runs on your computer and the pages look the same.
     text: >-
-      This reads the printed text on each scanned page and places it invisibly over the picture, so you can
-      search, select and copy while the pages look the same. It is meant for clear English and Chinese print and
-      drops accents. Use it on scans only, because a page that already has text would end up with a second copy.
+      Run OCR on a scanned PDF to add a searchable text layer over each page. The scan looks the same, and you
+      can select and copy the words. Clear English and Chinese print work best. Check accents and skip pages
+      that already have selectable text to avoid duplicate layers.
     say:
       - Make this scanned contract searchable.
       - Turn this scan into text I can edit.
@@ -287,9 +283,9 @@ SVG:
     title: Convert an image to SVG
     description: Trace a PNG or JPG logo, icon or drawing into vector shapes that scale to any size. Choose full color or black and white.
     text: >-
-      This traces the shapes in a picture and saves them as an SVG that stays sharp at any size. It works well for
-      logos, icons and flat drawings. Photos become a mosaic of color patches in a large file, and any words in the
-      picture become shapes that you cannot edit as text.
+      Trace a PNG or JPG logo to turn its edges into scalable SVG paths. Start with a simple drawing and a few
+      flat colors. Detailed photos can turn into thousands of small shapes, and any lettering becomes outlines
+      you can’t edit as text.
     say:
       - Turn this PNG logo into an SVG.
       - Trace this ink drawing in black and white.
@@ -302,9 +298,9 @@ SVG:
     title: Convert SVG to PNG
     description: Render an SVG as a sharp PNG at the width you need, up to 8192 pixels. Transparent backgrounds stay transparent.
     text: >-
-      This draws an SVG as a PNG at the width, height or scale you choose. Use it for apps, slides and social posts that
-      do not accept SVG. Text is drawn with the fonts on your computer, so a logo with an uninstalled font can look
-      different unless its text is turned into outlines first.
+      Pick the width you need in pixels and export a PNG for your slide, app or social post. If the logo
+      includes text, install the matching font or turn the letters into paths first. Otherwise the lettering
+      may change on export.
     say:
       - Export this SVG logo as a PNG, 1024 pixels wide.
       - Make a PNG badge from this icon.
@@ -318,9 +314,9 @@ SVG:
     title: Create a favicon from a logo
     description: Turn an SVG or PNG logo into favicon.ico, browser PNGs, an Apple touch icon and Android icons, packed in one ZIP.
     text: >-
-      This makes the icon files a website needs from one logo and packs them in a ZIP. Start from a square logo or
-      symbol, because a long wordmark is hard to read at 16 pixels. It makes the pictures only, so you still add the
-      link tags to your page.
+      Use a square symbol that you can still recognize at 16 pixels. CreativeWorkshop turns it into a ZIP of
+      icons for browsers and mobile home screens. Unpack the files on your site and add the icon links to your
+      HTML.
     say:
       - Make a favicon set from this SVG logo.
       - Create website icons from this PNG with a white background.
@@ -334,9 +330,9 @@ SVG:
     title: Convert 3D models between GLB, OBJ and STL
     description: Convert 3D models between GLB, glTF, OBJ, STL, PLY, OFF and 3MF without opening a 3D editor or uploading the model.
     text: >-
-      This changes a 3D model from one file format to another, for example GLB to STL for a slicer. It reads and writes
-      GLB, glTF, OBJ, STL, PLY, OFF and 3MF, but not FBX, STEP or Blender files. The parts are joined into one mesh,
-      animation is dropped, and STL holds the shape without colors.
+      To open a GLB model in a slicer, convert it to STL. The converter joins parts into a single mesh and
+      drops animation. STL also drops colors. You can convert between GLB, glTF, OBJ, STL, PLY, OFF and 3MF.
+      FBX, STEP and Blender project files need a different exporter.
     say:
       - Convert this GLB model to STL for my slicer.
       - Turn this OBJ into a GLB for the web.
@@ -348,9 +344,9 @@ SVG:
     title: Repair an STL file for 3D printing
     description: Fix flipped faces and small holes in a 3D model, check whether it is watertight, and export a centered STL for your slicer.
     text: >-
-      This fixes face directions, merges duplicate points and fills small holes, then centers the model and saves an
-      STL. The inspection tool tells you whether the result is watertight. It cannot rebuild large missing areas or
-      thicken thin walls, and it treats Y as up, so you may need to turn the model in your slicer.
+      Repair flipped faces and small holes, then check whether the mesh is watertight before slicing. The print
+      recipe merges duplicate points and centers the model with Y pointing up. Check the orientation in your
+      slicer. Large gaps and thin walls may still need manual edits.
     say:
       - Fix this STL so it prints cleanly.
       - Check whether this model is watertight.
@@ -363,11 +359,11 @@ SVG:
 Fonts:
   - slug: convert-font-to-woff2
     title: Convert a TTF or OTF font to WOFF2
-    description: Compress a desktop font to WOFF2 or WOFF for your website. Drop the characters you do not need to make it smaller still.
+    description: Compress a desktop font to WOFF2 or WOFF for your website. Keep only the characters you need to reduce the file size.
     text: >-
-      This packs a TTF or OTF font as WOFF2, which modern browsers load. The Latin recipe makes it smaller still by
-      keeping only basic English letters, digits and punctuation, so do not use it when you need accents or other
-      alphabets. Check that the font license allows use on websites.
+      Convert a TTF or OTF file to WOFF2 for your website. If you only need basic English letters, digits and
+      punctuation, the Latin recipe makes a smaller file. Keep the full font or choose your own characters for
+      accents and other scripts. Check the font’s web license before publishing.
     say:
       - Convert this TTF to WOFF2 for my website.
       - Make this font smaller by keeping only English characters.
@@ -382,9 +378,9 @@ Color:
     title: Check color contrast for WCAG
     description: Get the WCAG 2.1 contrast ratio of a text and background color, and see whether the pair passes AA and AAA for normal and large text.
     text: >-
-      This measures the contrast between a text color and its background and reports whether the pair passes WCAG 2.1 AA
-      and AAA. Put the two colors in a small JSON file such as `{"foreground": "#767676", "background": "#ffffff"}`. It
-      checks one pair at a time and does not scan a page or a screenshot.
+      Put a text color and a background color in a JSON file, for example `{"foreground": "#767676",
+      "background": "#ffffff"}`. The report gives their contrast ratio and WCAG 2.1 AA and AAA results for
+      normal and large text. Check each pair separately.
     say:
       - "Does #767676 on white pass WCAG AA?"
       - Check the contrast of our button text and background.
@@ -394,11 +390,11 @@ Color:
 
   - slug: get-color-palette-from-image
     title: Get a color palette from an image
-    description: Pull the main colors out of a photo or design with hex codes and how much of the picture each one covers.
+    description: Get a photo’s dominant colors as hex codes and see the share of each color. Export an SVG swatch card or design tokens.
     text: >-
-      This picks out the main colors of a picture and lists their hex codes and share of the image. Save them as a
-      palette, an SVG card of swatches or design tokens for a website or brand board. A small but important accent color
-      can be missed, so ask for more colors when one is absent.
+      Extract a palette from a photo to see the main colors, their hex codes and how much of the image each
+      covers. Ask for more colors if the first pass misses a small accent. You can also save the swatches as an
+      SVG or export design tokens for a website.
     say:
       - Give me the hex codes of the main colors in this photo.
       - Make a swatch card from this poster.
@@ -413,9 +409,9 @@ Metadata:
     title: Remove location and EXIF data from a photo
     description: See what a photo reveals about where and when it was taken, then remove the GPS, camera and author data on your own computer.
     text: >-
-      Photos can carry the place, time and camera they were taken with. This shows you that data and saves a copy
-      without it, and it also works on PDFs and audio files. It does not change what the picture shows, so blur faces,
-      street signs or number plates separately.
+      Check a photo’s EXIF data for GPS coordinates, the date and camera details. Strip that metadata from a
+      copy before sharing it. Faces, street signs and license plates will still be visible, so blur them
+      separately. You can also inspect metadata in audio files and PDFs.
     say:
       - What does this photo say about where it was taken?
       - Remove the location and camera data from these photos before I post them.

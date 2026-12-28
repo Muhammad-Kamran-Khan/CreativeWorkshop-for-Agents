@@ -17,6 +17,7 @@ from compose import compose  # noqa: E402
 
 FIXTURES = {
     "Image": os.path.join(ROOT, "conformance", "fixtures", "image", "landscape.png"),
+    "RawImage": os.path.join(ROOT, "conformance", "fixtures", "raw", "landscape.dng"),
     "LayeredImage": os.path.join(ROOT, "conformance", "fixtures", "layered", "character.psd"),
     "Rig": os.path.join(ROOT, "conformance", "fixtures", "rig", "character.rig"),
     "Animation": os.path.join(ROOT, "conformance", "fixtures", "animation", "sample.json"),
@@ -36,24 +37,55 @@ FIXTURES = {
     "Any": os.path.join(ROOT, "conformance", "fixtures", "image", "landscape.png"),
 }
 CAPABILITY_FIXTURES = {
+    "video.transform.flatten-360": os.path.join(ROOT, "conformance", "fixtures", "video", "room-360.mp4"),
+    "video.composite.green-screen": os.path.join(ROOT, "conformance", "fixtures", "video", "green-screen.mp4"),
+    "image.organize.deduplicate": os.path.join(ROOT, "conformance", "fixtures", "archive", "photos.zip"),
+    "image.analyze.duplicates": os.path.join(ROOT, "conformance", "fixtures", "archive", "photos.zip"),
+    "image.composite.panorama": os.path.join(ROOT, "conformance", "fixtures", "image", "panorama-left.jpg"),
+    "image.analyze.codes": os.path.join(ROOT, "conformance", "fixtures", "image", "codes.png"),
+    "video.timeline.split-scenes": os.path.join(ROOT, "conformance", "fixtures", "video", "scenes.mp4"),
+    "document.pdf.bookmarks": os.path.join(ROOT, "conformance", "fixtures", "document", "headings.pdf"),
+    "animation.sprite.unpack": os.path.join(ROOT, "conformance", "fixtures", "image", "sprites.png"),
+    "document.scan.cleanup": os.path.join(ROOT, "conformance", "fixtures", "document", "scan.pdf"),
+    "vector.convert.icon-font": os.path.join(ROOT, "conformance", "fixtures", "archive", "icons.zip"),
     "image.layers.to-psd": os.path.join(ROOT, "conformance", "fixtures", "layered", "character.ai"),
+    "audio.restore.enhance-speech": os.path.join(ROOT, "conformance", "fixtures", "audio", "speech.flac"),
     "document.convert.markup": os.path.join(ROOT, "conformance", "fixtures", "document", "sample.md"),
     "document.convert.html-to-pdf": os.path.join(ROOT, "conformance", "fixtures", "document", "sample.html"),
     "document.convert.office-format": os.path.join(ROOT, "conformance", "fixtures", "document", "sample.xlsx"),
     "document.pdf.fill-form": os.path.join(ROOT, "conformance", "fixtures", "document", "form.pdf"),
+    "document.pdf.mail-merge": os.path.join(ROOT, "conformance", "fixtures", "document", "form.pdf"),
     "document.extract.tables": os.path.join(ROOT, "conformance", "fixtures", "document", "table.pdf"),
+    "document.extract.attachments": os.path.join(ROOT, "conformance", "fixtures", "document", "attachments.pdf"),
     "document.convert.markdown-to-pdf": os.path.join(ROOT, "conformance", "fixtures", "document", "sample.md"),
     "video.analyze.track-faces": os.path.join(ROOT, "conformance", "fixtures", "video", "face.mp4"),
+    "video.audio.sync": os.path.join(ROOT, "conformance", "fixtures", "video", "take.mp4"),
+    "video.composite.replace-surface": os.path.join(ROOT, "conformance", "fixtures", "video", "sign.mp4"),
+    "video.restore.remove-object": os.path.join(ROOT, "conformance", "fixtures", "video", "passer-by.mp4"),
     "video.effects.blur-faces": os.path.join(ROOT, "conformance", "fixtures", "video", "face.mp4"),
     "video.effects.hide-areas": os.path.join(ROOT, "conformance", "fixtures", "video", "face.mp4"),
+    "video.segment.remove-background": os.path.join(ROOT, "conformance", "fixtures", "video", "face.mp4"),
     "video.transform.reframe-smart": os.path.join(ROOT, "conformance", "fixtures", "video", "face.mp4"),
     "image.analyze.text": os.path.join(ROOT, "conformance", "fixtures", "image", "text-sample.png"),
     "image.animated.optimize": os.path.join(ROOT, "conformance", "fixtures", "image", "anim.gif"),
     "image.animated.extract-frames": os.path.join(ROOT, "conformance", "fixtures", "image", "anim.gif"),
+    "image.animated.color-adjust": os.path.join(ROOT, "conformance", "fixtures", "image", "anim.gif"),
 }
 
 EXTRA_FIXTURES = {      # when a second input needs more than any file of its type
+    "video.timeline.chapters": {"chapters": os.path.join(ROOT, "conformance", "fixtures", "text", "chapters.txt")},
+    "font.merge.combine": {"other": os.path.join(ROOT, "conformance", "fixtures", "font", "greek.ttf")},
+    "image.composite.panorama": {"following": os.path.join(ROOT, "conformance", "fixtures", "image", "panorama-right.jpg")},
+    "animation.sprite.unpack": {"atlas": os.path.join(ROOT, "conformance", "fixtures", "data", "sprites.json")},
+    "document.pdf.mail-merge": {"data": os.path.join(ROOT, "conformance", "fixtures", "data", "forms.csv")},
+    "video.color.match-look": {"reference": FIXTURES["Video"]},
+    "video.audio.match-mix": {"reference": FIXTURES["Video"]},
+    "video.audio.sync": {"audio": os.path.join(ROOT, "conformance", "fixtures", "audio", "speech.flac")},
+    "vector.convert.icon-font": {"codes": os.path.join(ROOT, "conformance", "fixtures", "data", "icons.json")},
     "video.effects.hide-areas": {"areas": os.path.join(ROOT, "conformance", "fixtures", "data", "areas.json")},
+    "video.timeline.apply-edit-blueprint": {
+        "blueprint": os.path.join(ROOT, "conformance", "fixtures", "data", "edit-blueprint.json"),
+    },
 }
 
 

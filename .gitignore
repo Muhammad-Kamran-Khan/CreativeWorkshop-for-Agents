@@ -34,6 +34,7 @@ site/assets/stats.svg
 site/reference.html
 site/jobs/
 site/sitemap.xml
+site/llms.txt
 
 # Built by tools/build_bundle.py for each release
 dist/

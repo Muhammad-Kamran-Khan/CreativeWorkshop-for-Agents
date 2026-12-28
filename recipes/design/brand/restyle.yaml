@@ -1,0 +1,11 @@
+recipe: design.brand.restyle
+version: 1.0.0
+title: Extract a brand kit and render a branded share card
+summary: Extract a deterministic brand kit archive from a brand image and immediately apply it to produce a styled Open Graph banner.
+inputs: { image: Image }
+outputs:
+  kit:  { type: Archive, from: $kit }
+  card: { type: Image, from: $card }
+steps:
+  kit:  { use: design.brand.extract-kit@1, in: $inputs.image }
+  card: { use: design.brand.apply-kit@1, in: { source: $inputs.image, kit: $kit }, with: { layout: og-banner } }

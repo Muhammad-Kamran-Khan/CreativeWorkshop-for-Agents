@@ -1,0 +1,37 @@
+capability: document.pdf.crop
+version: 1.0.0
+summary: Crop the view of selected PDF pages. All pages and their underlying content stay in the file.
+inputs:
+  document:
+    type: Document
+    primary: true
+outputs:
+  document:
+    type: Document
+    primary: true
+settings:
+  left:
+    type: number
+    minimum: 0
+    default: 0
+    description: left edge of the crop rectangle in PDF points from the page's left edge
+  bottom:
+    type: number
+    minimum: 0
+    default: 0
+    description: bottom edge of the crop rectangle in PDF points from the page's bottom edge
+  right:
+    type: number
+    minimum: 0
+    default: 0
+    description: right edge in PDF points from the page's left edge; 0 uses the page edge
+  top:
+    type: number
+    minimum: 0
+    default: 0
+    description: top edge in PDF points from the page's bottom edge; 0 uses the page edge
+  pages:
+    type: string
+    default: ''
+    description: optional page selection such as 1, 2-3, or odd; blank crops every page
+deterministic: true

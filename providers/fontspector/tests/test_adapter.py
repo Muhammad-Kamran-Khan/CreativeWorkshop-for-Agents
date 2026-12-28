@@ -267,5 +267,15 @@ class Adapter(unittest.TestCase):
         self.assertEqual(data["worst_status"], "ERROR")
 
 
+    def test_the_same_font_gives_the_same_report(self):
+        # fontspector lists its sections and findings in a different order on every run.
+        reports = []
+        for _ in range(2):
+            response, out_dir = self.invoke(FONT)
+            with open(response["result"]["outputs"]["report"]["path"], "rb") as f:
+                reports.append(f.read())
+        self.assertEqual(reports[0], reports[1])
+
+
 if __name__ == "__main__":
     unittest.main()

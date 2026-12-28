@@ -1,0 +1,11 @@
+capability: 3d.format.compress
+version: 1.0.0
+title: Compress a 3D model to GLB
+summary: Shrink a 3D model into a smaller GLB with meshopt compression; the viewer must support meshopt.
+inputs:
+  mesh: { type: Mesh, primary: true, description: "self-contained GLB or glTF, or OBJ without external materials" }
+outputs:
+  mesh: { type: Mesh, primary: true }
+settings:
+  level: { type: string, enum: [normal, high], default: normal, description: "how hard to compress" }
+deterministic: true

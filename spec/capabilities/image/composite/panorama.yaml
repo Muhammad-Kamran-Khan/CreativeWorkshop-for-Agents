@@ -1,0 +1,24 @@
+capability: image.composite.panorama
+version: 1.0.0
+summary: Join overlapping photos into one wide picture, a panorama, or put a poster or map scanned in parts back together.
+inputs:
+  image: { type: Image, primary: true, description: "one of the photos; the order does not matter" }
+  following: { type: Image, description: "another photo that shares about a third of its view with the first" }
+outputs:
+  image: { type: Image, primary: true, description: "the joined picture at the resolution of the photos" }
+settings:
+  extra_images:
+    type: string
+    default: ""
+    description: "comma-separated paths to more photos of the same view"
+  kind:
+    type: string
+    enum: [view, flat]
+    default: view
+    description: "view for photos taken by turning the camera on one spot; flat for scans and for a camera moved along something flat, such as a poster, a map or a wall"
+  edges:
+    type: string
+    enum: [crop, transparent, black]
+    default: crop
+    description: "photos never line up into a clean rectangle: crop cuts to the largest one that is filled, transparent and black keep everything"
+deterministic: true

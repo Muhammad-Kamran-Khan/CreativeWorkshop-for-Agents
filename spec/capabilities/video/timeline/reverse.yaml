@@ -1,0 +1,25 @@
+capability: video.timeline.reverse
+version: 1.0.0
+summary: Play a video backwards, or forwards and back again without a jump (boomerang), as often as you like.
+inputs:
+  video: { type: Video, primary: true }
+outputs:
+  video: { type: Video, primary: true, description: "same size and speed as the original" }
+settings:
+  mode:
+    type: string
+    enum: [reverse, boomerang]
+    default: reverse
+    description: "reverse plays from the end to the start; boomerang plays forwards and then back"
+  repeat:
+    type: integer
+    minimum: 1
+    maximum: 20
+    default: 1
+    description: "how many times to play the result, for a boomerang that keeps swinging"
+  sound:
+    type: string
+    enum: [reverse, mute]
+    default: reverse
+    description: "reverse plays the sound along with the picture; mute leaves it out"
+deterministic: true

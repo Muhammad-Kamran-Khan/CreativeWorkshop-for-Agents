@@ -5,11 +5,19 @@ import io
 import json
 import math
 import os
+import shutil
 import sys
+import tempfile
+import zipfile
 from collections import Counter
 
 import fitz
+from docx.opc.constants import RELATIONSHIP_TYPE
+from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
+from docx.text.run import Run
 from pdf2docx import Converter
+from pdf2docx.common import docx as library_docx
 from pdf2docx.converter import ConversionException, MakedocxException
 from pdf2docx.page.RawPageFactory import RawPageFactory
 from pdf2docx.page.RawPageFitz import RawPageFitz
@@ -61,6 +69,33 @@ def _turn_upright(page):
     # A few words next to a picture, such as a photo credit, say nothing about which way up the picture is.
     if turn != RIGHT and (letters >= 100 or not page.get_images()):
         page.set_rotation((page.rotation - 90 * turn) % 360)
+
+
+def _blank(span):
+    return not any(char["c"].strip() for char in span["chars"])
+
+
+def _keep_spaces(line):
+    """Give spaces between words to the piece of text before them.
+
+    A space in another font than its neighbours is a piece of its own, and pdf2docx leaves out blank pieces. The space
+    gets the height of the words, for a larger one would push the lines apart.
+    """
+    level = abs(line["dir"][0]) > 0.5
+    spans, spaces = [], []
+    for span in line["spans"]:
+        if _blank(span):
+            spaces += span["chars"]
+            continue
+        if spaces and spans:
+            words = _box({"spans": spans[-1:]})
+            for char in spaces:
+                x0, y0, x1, y1 = char["bbox"]
+                char["bbox"] = (x0, words.y0, x1, words.y1) if level else (words.x0, y0, words.x1, y1)
+            spans[-1] = {**spans[-1], "chars": spans[-1]["chars"] + spaces}
+        spans.append(span)
+        spaces = []
+    line["spans"] = spans or line["spans"]
 
 
 def _box(line):
@@ -165,6 +200,7 @@ class _Page(RawPageFitz):
         self._keep_slanted(blocks, slanted)
         for block in blocks:
             for line in block["lines"]:
+                _keep_spaces(line)
                 for span in line["spans"]:
                     span["bbox"] = tuple(_box({"spans": [span]}))
         return [block for block in blocks if block["lines"]]
@@ -204,6 +240,21 @@ class _Page(RawPageFitz):
 RawPageFactory.MAP["PYMUPDF"] = _Page
 
 
+def _add_hyperlink(paragraph, url, text):
+    """Add a link to a paragraph and return its text, to be formatted.
+
+    pdf2docx puts the link inside a piece of text, where Word files cannot have one, so its words do not show.
+    """
+    link = OxmlElement("w:hyperlink")
+    link.set(qn("r:id"), paragraph.part.relate_to(url, RELATIONSHIP_TYPE.HYPERLINK, is_external=True))
+    link.set(qn("w:history"), "1")
+    paragraph._p.append(link)
+    run = Run(OxmlElement("w:r"), paragraph)
+    link.append(run._r)
+    run.text = text
+    return run
+
+
 def convert_pdf_to_docx(inp, s, out_dir):
     start_page = int(s.get("start_page", 0))
     end_page = int(s.get("end_page", 0))
@@ -223,13 +274,32 @@ def convert_pdf_to_docx(inp, s, out_dir):
             for number in range(pages)[start_page:end]:
                 _turn_upright(cv.fitz_doc[number])
             # by default a page that fails is left out without a word
-            cv.convert(out, start=start_page, end=end, ignore_page_error=False)
+            original = library_docx.add_hyperlink
+            try:
+                library_docx.add_hyperlink = _add_hyperlink
+                cv.convert(out, start=start_page, end=end, ignore_page_error=False)
+            finally:
+                library_docx.add_hyperlink = original
+            _undate_parts(out)
         except (ConversionException, MakedocxException) as exc:
             raise ValueError(f"{exc}. Use start_page and end_page to convert the other pages") from exc
         finally:
             cv.close()
     return {"document": {"path": out, "format": "docx",
                          "props": {"format": "docx", "bytes": os.path.getsize(out)}}}
+
+
+def _undate_parts(path):
+    """Word files are ZIP archives, and every part was stamped with the time it was written."""
+    with tempfile.TemporaryDirectory(dir=os.path.dirname(path)) as tmp:
+        dest = os.path.join(tmp, "document.docx")
+        with zipfile.ZipFile(path) as src, zipfile.ZipFile(dest, "w") as dst:
+            for info in src.infolist():
+                part = zipfile.ZipInfo(info.filename)
+                part.compress_type, part.external_attr = info.compress_type, info.external_attr
+                with src.open(info) as source, dst.open(part, "w") as target:
+                    shutil.copyfileobj(source, target)
+        os.replace(dest, path)
 
 
 def invoke(params):

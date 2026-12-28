@@ -154,6 +154,20 @@ class Tools(unittest.TestCase):
         data, _ = self.call("search", query="PNG to JPG", limit=1)
         self.assertEqual([b["id"] for b in data["blocks"]], ["image.format.convert"])
 
+    def test_search_treats_markdown_and_md_as_the_same_format(self):
+        def ids(query):
+            data, error = self.call("search", query=query)
+            self.assertFalse(error, query)
+            return [block["id"] for block in data["blocks"]]
+
+        for query, expected in (("pdf to md", "document.extract.markdown"),
+                                ("md to pdf", "document.convert.markdown-to-pdf"),
+                                ("docx to md", "document.convert.markup")):
+            with self.subTest(query=query):
+                matches = ids(query)
+                self.assertEqual(matches, ids(query.replace("md", "markdown")))
+                self.assertIn(expected, matches)
+
     def test_search_types_ignore_case_and_reject_unknown_names(self):
         self.assertEqual(self.call("search", in_type="image", out_type="VECTOR"),
                          self.call("search", in_type="Image", out_type="Vector"))
@@ -191,6 +205,25 @@ class Tools(unittest.TestCase):
         self.assertTrue(os.path.isfile(output))
         self.assertTrue(os.path.normcase(output).startswith(os.path.normcase(os.path.realpath(self.work))))
         self.assertEqual(data["results"][0]["steps"][0]["block_id"], "image.adjust.invert")
+
+    def test_svg_warnings_are_reported_on_fresh_and_cached_runs(self):
+        path = os.path.join(self.work, "card.svg")
+        picture = f"picture-{os.path.basename(self.work)}.png"
+        with open(path, "w", encoding="utf-8") as f:
+            f.write('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10">'
+                    f'<image href="{picture}" width="1" height="1"/></svg>')
+        args = {"target": "vector.render.raster", "files": ["card.svg"]}
+        warning = f"Missing linked SVG image: {picture!r}"
+        for cached in (False, True):
+            data, error = self.call("run", **args)
+            self.assertFalse(error, data)
+            step = data["results"][0]["steps"][0]
+            self.assertEqual(step["cached"], cached)
+            self.assertEqual(step["warnings"], [warning])
+        cli = subprocess.run([sys.executable, os.path.join(ROOT, "assembly", "compose.py"),
+                              "run", args["target"], path, "-o", os.path.join(self.work, "card.png")],
+                             capture_output=True, text=True, encoding="utf-8", check=True)
+        self.assertIn(warning, cli.stdout)
 
     def test_secondary_inputs_follow_workspace_and_file_contents(self):
         layer = os.path.join(self.work, "layer.png")
@@ -232,6 +265,24 @@ class Tools(unittest.TestCase):
         data, error = self.call("run", **args, settings={"extra_images": "d.png, e.png, a, b.png"})
         self.assertFalse(error, data)
 
+    def test_raw_photos_need_development_before_main_or_extra_image_inputs(self):
+        raw = "camera.DNG"
+        shutil.copy(os.path.join(ROOT, "conformance", "fixtures", "raw", "landscape.dng"), os.path.join(self.work, raw))
+        for method in ("plan", "run"):
+            with self.subTest(method=method):
+                for target, files, settings in (
+                    ("image.composite.grid", [raw], {}),
+                    ("image.composite.grid", ["photo.png"], {"extra_images": f"photo.png, {raw}"}),
+                    ("image.composite.blend", ["photo.png"], {"top_path": raw}),
+                    ("image.composite.overlay", ["photo.png"], {"overlay_path": raw}),
+                    ("image.composite.mask", ["photo.png"], {"mask_path": raw}),
+                    ("image.analyze.compare", ["photo.png"], {"reference": raw}),
+                ):
+                    data, error = self.call(method, target=target, files=files, settings=settings)
+                    self.assertTrue(error)
+                    self.assertEqual(data["code"], "wire.type-mismatch")
+                    self.assertIn("image.format.develop-raw", data["fix"])
+
     def test_blank_extra_file_entries_do_not_select_a_file_starting_with_a_comma(self):
         shutil.copy(os.path.join(os.path.dirname(FIXTURE), "text-sample.png"), os.path.join(self.work, ",photo.png"))
         args = {"target": "image.composite.grid", "files": ["photo.png"], "output_dir": "empty-slots"}
@@ -263,6 +314,30 @@ class Tools(unittest.TestCase):
         self.assertEqual(list(made), ["dark", "facts"])
         self.assertTrue(all(os.path.isfile(m["output"]) for m in made.values()))
         self.assertIn("width", made["facts"]["data"])
+
+    def test_run_accepts_a_pipeline_result_without_warnings(self):
+        source = os.path.join(self.work, "photo.png")
+        ref = {"path": source, "format": "png"}
+        result = {"input": source, "output": ref, "outputs": {"image": ref}, "steps": []}
+        with mock.patch.object(self.mcp.pipeline, "run", return_value=[result]):
+            data, error = self.call("run", target="image.adjust.invert", files=["photo.png"], output_dir="legacy")
+        self.assertFalse(error, data)
+        self.assertNotIn("warnings", data["results"][0])
+        self.assertTrue(os.path.isfile(data["results"][0]["output"]))
+
+    def test_run_reports_pictures_that_stay_links(self):
+        for name, body in (("card.svg", '<image href="gone.png"/><image href="photo.png"/>'), ("plain.svg", "")):
+            with open(os.path.join(self.work, name), "w", encoding="utf-8") as f:
+                f.write(f'<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>')
+
+        def execute(step, inputs):
+            return {"outputs": {step["out_port"]: inputs[step["in_port"]]}, "cached": True, "seconds": 0, "provider": "x", "upstream_version": "1"}
+
+        with mock.patch.object(self.mcp.pipeline.executor, "execute", side_effect=execute):
+            data, error = self.call("run", target="vector.svg.normalize", files=["card.svg", "plain.svg"])
+        self.assertFalse(error, data)
+        self.assertEqual(data["results"][0]["warnings"], ["The picture gone.png was not put into the SVG: there is no such file."])
+        self.assertNotIn("warnings", data["results"][1])
 
     def test_run_a_recipe_file(self):
         recipe = os.path.join(ROOT, "recipes", "image", "social", "retro-avatar.yaml")

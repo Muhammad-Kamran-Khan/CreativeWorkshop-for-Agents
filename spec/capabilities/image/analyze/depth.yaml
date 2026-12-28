@@ -1,0 +1,9 @@
+capability: image.analyze.depth
+version: 1.0.0
+summary: Estimate a relative depth map from a single image.
+inputs:
+  image: { type: Image, primary: true }
+outputs:
+  depth: { type: Image, primary: true }
+settings: {}
+deterministic: true

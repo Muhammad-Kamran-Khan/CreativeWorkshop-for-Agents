@@ -32,7 +32,9 @@ bindings:
   - image.web.icon-set@1
   - image.animated.extract-frames@1
   - image.animated.assemble@1
+  - image.animated.color-adjust@1
   - animation.sprite.pack@1
+  - animation.sprite.unpack@1
   - color.profile.inspect@1
   - image.adjust.invert@1
   - image.adjust.grayscale@1
@@ -63,8 +65,11 @@ bindings:
   - image.analyze.histogram@1
   - image.analyze.palette@1
   - design.typeset.text-image@1
+  - design.brand.extract-kit@1
+  - design.brand.apply-kit@1
+  - material.texture.channel-pack@1
 
-version: 0.2.9
+version: 0.3.0
 status: experimental
 license: Apache-2.0           # this adapter; Pillow itself is MIT-CMU
 maintainers: []

@@ -2,6 +2,7 @@
 
 Pure Python stdlib (CIE Lab perceptual distance) + only src/colornames.csv from meodai/color-names.
 """
+import codecs
 import csv
 import heapq
 import json
@@ -117,9 +118,20 @@ def _dataset():
     return entries
 
 
+def _read_text(path):
+    """The text of a file. PowerShell and Notepad also save UTF-16, and older programs Windows-1252."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", "replace")
+
+
 def convert_name(inp, s, out_dir):
-    with open(inp, encoding="utf-8-sig") as f:
-        payload = json.load(f)
+    payload = json.loads(_read_text(inp))
     if isinstance(payload, str):
         raw = payload
     elif isinstance(payload, dict) and isinstance(payload.get("color"), str):

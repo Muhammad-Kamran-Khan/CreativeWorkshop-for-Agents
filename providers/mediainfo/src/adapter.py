@@ -144,8 +144,11 @@ def _hdr(track):
 
 def _rotation(track):
     """Clockwise degrees a player turns the stored picture."""
-    value = _whole(track.rotation)
-    return None if value is None else value % 360
+    degrees = _number(track.rotation)
+    if degrees is None:
+        return None
+    normalized = round(degrees % 360, 3)
+    return int(normalized) if normalized.is_integer() else normalized
 
 
 def _number(value):

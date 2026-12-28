@@ -1,0 +1,18 @@
+capability: video.timeline.auto-clip
+version: 1.0.0
+summary: Edit a raw video into a tight social clip by jump-cutting long pauses, alternating a subtle punch-in, reframing, and leveling the speech.
+inputs:
+  video: { type: Video, primary: true }
+outputs:
+  video: { type: Video, primary: true }
+settings:
+  start:                { type: number, minimum: 0.0, maximum: 86400.0, default: 0.0, description: "start of the window to edit, in seconds" }
+  end:                  { type: number, minimum: 0.0, maximum: 86400.0, default: 0.0, description: "end of the window to edit, in seconds; 0 keeps through the end" }
+  remove_silence:       { type: boolean, default: true, description: "jump-cut pauses longer than min_silence, keeping a short breath around each cut" }
+  silence_threshold_db: { type: number, minimum: -90.0, maximum: 0.0, default: -35.0, description: "level in dB below which sound counts as a pause" }
+  min_silence:          { type: number, minimum: 0.05, maximum: 30.0, default: 0.5, description: "shortest pause, in seconds, that gets cut" }
+  padding:              { type: number, minimum: 0.0, maximum: 2.0, default: 0.12, description: "breath kept on each side of a removed pause, in seconds" }
+  punch_in:             { type: boolean, default: true, description: "alternate a subtle centered zoom on consecutive kept segments" }
+  aspect_ratio:         { type: string, enum: [keep, '9:16', '1:1', '4:5', '16:9'], default: keep, description: "keep the original shape, or center-crop to 9:16, 1:1, 4:5 or 16:9" }
+  normalize_audio:      { type: boolean, default: true, description: "level speech loudness for social playback" }
+deterministic: true

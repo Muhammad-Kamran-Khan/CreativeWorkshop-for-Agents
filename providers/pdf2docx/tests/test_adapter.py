@@ -109,6 +109,25 @@ class Pdf2DocxTests(unittest.TestCase):
                     pdf.xref_set_key(xref, "Encoding", encoding[:-1] + "V")
         self.assertEqual(self.words(self.convert(draw)), "\u65e5\u672c\u8a9e \u4e8c\u884c\u76ee")
 
+    def test_keeps_a_space_in_another_font_than_the_words_around_it(self):
+        def draw(pdf):
+            text = fitz.TextWriter(pdf.new_page().rect)
+            end = fitz.Point(72, 100)
+            for word, font in (("Call", "hebo"), (" ", "helv"), ("Monday", "hebo"), ("  ", "tiro"), ("only", "helv")):
+                _, end = text.append(end, word, font=fitz.Font(font), fontsize=12)
+            text.write_text(pdf[0])
+        self.assertEqual(self.words(self.convert(draw)), "Call Monday only")
+
+    def test_a_large_space_does_not_cost_a_line(self):
+        def draw(pdf):
+            page = pdf.new_page()
+            for i in range(6):
+                page.insert_text((72, 100 + 14 * i), f"Line {i} of the")
+                if i == 2:
+                    page.insert_text((139, 100 + 14 * i), " ", fontname="tiro", fontsize=30)
+                page.insert_text((147, 100 + 14 * i), "report")
+        self.assertEqual(self.words(self.convert(draw)), " ".join(f"Line {i} of the report" for i in range(6)))
+
     def test_slanted_label_stays_and_watermark_does_not_break_the_text(self):
         def draw(pdf):
             page = pdf.new_page()
@@ -134,6 +153,20 @@ class Pdf2DocxTests(unittest.TestCase):
             page.insert_text((72, 118), "Second visible line")
         self.assertEqual(self.words(self.convert(draw)), "Visible title Second visible line")
 
+    def test_links_keep_their_words_and_look(self):
+        def draw(pdf):
+            page = pdf.new_page()
+            page.insert_text((72, 100), "Read the ")
+            page.insert_text((120, 100), "terms of use", color=(0, 0, 1))
+            page.insert_text((190, 100), "before you buy.")
+            page.insert_link({"kind": fitz.LINK_URI, "from": fitz.Rect(119, 88, 187, 104),
+                              "uri": "https://example.com/a?b=1&c=2"})
+        document = self.convert(draw)
+        self.assertEqual(self.words(document), "Read the terms of use before you buy.")
+        link, = [link for p in document.paragraphs for link in p.hyperlinks]
+        self.assertEqual((link.text.strip(), link.address), ("terms of use", "https://example.com/a?b=1&c=2"))
+        self.assertEqual(str(link.runs[0].font.color.rgb), "0000FF")
+
     def test_names_a_page_that_cannot_be_converted(self):
         def draw(pdf):
             for number in range(3):
@@ -153,6 +186,21 @@ class Pdf2DocxTests(unittest.TestCase):
             return {"encryption": fitz.PDF_ENCRYPT_AES_256, "user_pw": "u", "owner_pw": "o"}
         with self.assertRaisesRegex(ValueError, "document.pdf.decrypt"):
             self.convert(draw)
+
+
+    def test_the_same_pdf_gives_the_same_docx(self):
+        files = []
+        for _ in range(2):
+            reply = self.call({"method": "invoke", "params": {
+                "capability": "document.convert.pdf-to-docx@1", "settings": {},
+                "inputs": {"document": {"path": PDF, "format": "pdf"}}, "output_dir": tempfile.mkdtemp(dir=self.tmp)}})[0]
+            path = reply["result"]["outputs"]["document"]["path"]
+            with zipfile.ZipFile(path) as zf:  # every part was stamped with the time it was written
+                self.assertEqual({info.date_time for info in zf.infolist()}, {(1980, 1, 1, 0, 0, 0)})
+                self.assertIsNone(zf.testzip())
+            with open(path, "rb") as f:
+                files.append(f.read())
+        self.assertEqual(files[0], files[1])
 
 
 if __name__ == "__main__":

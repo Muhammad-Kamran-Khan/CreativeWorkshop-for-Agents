@@ -1,0 +1,10 @@
+capability: video.timeline.chapters
+version: 1.0.0
+summary: Add named chapters to a video from a list of times, so that viewers can jump to a part.
+inputs:
+  video: { type: Video, primary: true }
+  chapters: { type: Text, description: "one chapter per line, such as 1:30 The city, as written in a YouTube description" }
+outputs:
+  video: { type: Video, primary: true, description: "the same video with chapters; picture and sound are not touched" }
+settings: {}
+deterministic: true

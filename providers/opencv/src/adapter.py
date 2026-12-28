@@ -112,6 +112,20 @@ def track_faces(path, settings, out_dir):
     return {"faces": {"path": out, "format": "json", "props": {"count": len(faces)}}}
 
 
+def global_motion_report(path, settings, out_dir):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import global_motion
+    try:
+        data = global_motion.analyze(path, float(settings.get("rate", 8)))
+    except ValueError as exc:
+        raise ProviderError("input.unreadable", str(exc), "Choose a readable video clip") from exc
+    out = os.path.join(out_dir, "motion.json")
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump(data, f, allow_nan=False)
+    return {"motion": {"path": out, "format": "json", "props": {"measured": data["measured"]}}}
+
+
 def preview(path, settings, out_dir):
     # The isolated protocol process does not include the adapter's directory on sys.path.
     if os.path.dirname(__file__) not in sys.path:
@@ -132,8 +146,79 @@ def preview(path, settings, out_dir):
                             "Check available disk space, output permissions and MP4 encoder support.") from exc
 
 
-HANDLERS = {"video.analyze.track-faces": ("video", track_faces),
-            "video.generate.blocking": ("plan", preview)}
+def replace_surface(path, settings, out_dir, artwork):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import surface
+    try:
+        return {"video": surface.replace(path, artwork, settings, out_dir)}
+    except surface.DecodeError as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the source video or export it again") from exc
+    except surface.Lost as exc:
+        raise ProviderError("input.unsuitable", str(exc),
+                            "trim the video to the part where the whole surface is visible, mark the corners in another "
+                            "frame with 'at', or change 'surroundings'") from exc
+    except ValueError as exc:
+        raise ProviderError("input.invalid", str(exc),
+                            "take a still with video.frames.thumbnail and read the four corners from it") from exc
+
+
+def remove_object(path, settings, out_dir):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import removal
+    import surface
+    try:
+        return {"video": removal.remove(path, settings, out_dir)}
+    except surface.DecodeError as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the source video or export it again") from exc
+    except (surface.Lost, removal.Unsuitable) as exc:
+        raise ProviderError("input.unsuitable", str(exc),
+                            "trim the video to a part where it keeps moving and stays clear of other moving things, or "
+                            "mark it in another frame with 'at'") from exc
+    except ValueError as exc:
+        raise ProviderError("input.invalid", str(exc),
+                            "take a still with video.frames.thumbnail and read two corners of the box from it") from exc
+
+
+def stitch_panorama(path, settings, out_dir, following):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import panorama
+    import photos
+    try:
+        return {"image": panorama.stitch([path, following, *photos.split_paths(settings.get("extra_images"))],
+                                         settings, out_dir)}
+    except photos.Unreadable as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the path and the file") from exc
+    except panorama.Unsuitable as exc:
+        raise ProviderError("input.unsuitable", str(exc),
+                            "use photos taken from one spot that share about a third of their view, or try the other "
+                            "'kind'") from exc
+
+
+def merge_exposures(path, settings, out_dir, following):
+    if os.path.dirname(__file__) not in sys.path:
+        sys.path.insert(0, os.path.dirname(__file__))
+    import exposures
+    import photos
+    try:
+        return {"image": exposures.merge([path, following, *photos.split_paths(settings.get("extra_images"))],
+                                         settings, out_dir)}
+    except photos.Unreadable as exc:
+        raise ProviderError("input.unreadable", str(exc), "check the path and the file") from exc
+    except exposures.Unsuitable as exc:
+        raise ProviderError("input.unsuitable", str(exc),
+                            "use the darker and brighter photos of one bracketed shot, straight from the camera") from exc
+
+
+HANDLERS = {"image.composite.merge-exposures": ("image", merge_exposures),
+            "image.composite.panorama": ("image", stitch_panorama),
+            "video.analyze.global-motion": ("video", global_motion_report),
+            "video.analyze.track-faces": ("video", track_faces),
+            "video.composite.replace-surface": ("video", replace_surface),
+            "video.generate.blocking": ("plan", preview),
+            "video.restore.remove-object": ("video", remove_object)}
 
 
 def describe(_params):
@@ -146,7 +231,8 @@ def invoke(params):
         raise ProviderError("provider.unsupported", f"opencv does not implement {capability}",
                             "check the bindings in machine.yaml")
     port, handler = HANDLERS[capability]
-    return {"outputs": handler(params["inputs"][port]["path"], params.get("settings") or {}, params["output_dir"])}
+    others = {name: item["path"] for name, item in params["inputs"].items() if name != port}
+    return {"outputs": handler(params["inputs"][port]["path"], params.get("settings") or {}, params["output_dir"], **others)}
 
 
 METHODS = {"describe": describe, "invoke": invoke}

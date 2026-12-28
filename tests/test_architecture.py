@@ -2,7 +2,9 @@
 
     .venv/bin/python -m unittest discover -s tests -v
 """
+import base64
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -77,6 +79,18 @@ class Pyramid(unittest.TestCase):
         self.assertEqual(level("image.effect.vintage-print"), 2)
         self.assertEqual(level("image.social.retro-avatar"), 3)
 
+    def test_run_only_reports_string_warnings_and_preserves_output_metadata(self):
+        for props, warnings in (("opaque", None), ({"warnings": "one"}, None),
+                                ({"warnings": [None, "one", 2]}, ["one"])):
+            with self.subTest(props=props):
+                output = {"props": props}
+                done = {"outputs": {"image": output}, "cached": True, "seconds": 0.0,
+                        "provider": "example", "upstream_version": None}
+                with mock.patch.object(self.s["executor"], "execute", return_value=done):
+                    result, = self.s["pipeline"].run("image.adjust.invert", [FIXTURE])
+                self.assertEqual(result["output"]["props"], props)
+                self.assertEqual(result["steps"][0].get("warnings"), warnings)
+
     def test_share_card_recipe_crops_resizes_and_budgets(self):
         steps = self.s["pipeline"].compile(self.s["pipeline"].load("image.web.og-card"))
         self.assertEqual([s["block_id"] for s in steps],
@@ -110,6 +124,14 @@ class Pyramid(unittest.TestCase):
         self.assertEqual([s["block_id"] for s in steps],
                          ["image.adjust.invert", "image.filter.blur", "image.analyze.properties"])
         self.assertEqual(steps[-1]["out_type"], "Data")
+
+    def test_cli_accepts_a_pipeline_result_without_warnings(self):
+        ref = {"path": FIXTURE, "format": "png"}
+        result = {"input": FIXTURE, "output": ref, "outputs": {"image": ref}, "steps": []}
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(self.s["pipeline"], "run", return_value=[result]):
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(self.s["interface"].main(["run", "image.adjust.invert", FIXTURE, "-o", folder]), 0)
+            self.assertEqual(os.listdir(folder), ["landscape.invert.png"])
 
     def test_cli_search_ranks_format_conversions_first(self):
         for query, expected in (("PNG to JPG", "image.format.convert"), ("tif to webp", "image.format.convert"),
@@ -323,6 +345,67 @@ class Graphs(unittest.TestCase):
                          "wire.type-mismatch")
         self.assertFalse(error_code(lambda: pipeline.plan("video.subtitle.burn-in", [self.CLIP], {"subtitle": self.SRT})))
 
+    def test_color_look_blueprint_can_feed_match_look(self):
+        pipeline = self.s["pipeline"]
+        steps = pipeline.compile({
+            "name": "color look round trip",
+            "inputs": {"clip": "Video"},
+            "outputs": {"video": {"type": "Video", "from": "$matched"}},
+            "steps": {
+                "look": {"use": "video.analyze.color-look-blueprint", "in": "$inputs.clip"},
+                "matched": {"use": "video.color.match-look",
+                            "in": {"video": "$inputs.clip", "reference": "$look.blueprint"}},
+            },
+        })
+        self.assertEqual(steps[1]["wires"]["reference"], ("step", 0, "blueprint"))
+        for reference, kind in (("reference.mp4", "Video"), ("color-look.zip", "Archive")):
+            with self.subTest(reference=reference):
+                steps = pipeline.compile(pipeline.load("video.color.match-look", {"reference": reference}))
+                self.assertEqual(steps[0]["wires"]["reference"], ("file", reference, kind))
+
+    def test_sound_blueprint_can_feed_match_mix(self):
+        pipeline = self.s["pipeline"]
+        graph = {"name": "t", "inputs": {"clip": "Video"},
+                 "steps": {"blueprint": {"use": "video.analyze.sound-blueprint", "in": "$inputs.clip"},
+                            "mix": {"use": "video.audio.match-mix",
+                                     "in": {"video": "$inputs.clip", "reference": "$blueprint.blueprint"}}},
+                 "outputs": {"video": {"type": "Video", "from": "$mix.video"}}}
+        self.assertFalse(error_code(lambda: pipeline.compile(graph)))
+        with tempfile.TemporaryDirectory() as folder:
+            saved = os.path.join(folder, "sound-blueprint.json")
+            with open(saved, "w", encoding="utf-8") as f:
+                json.dump({"kind": "sound-blueprint", "version": 1}, f)
+            self.assertFalse(error_code(lambda: pipeline.plan("video.audio.match-mix", [self.CLIP], {"reference": saved})))
+            self.assertFalse(error_code(lambda: pipeline.plan("video.audio.match-mix", [self.CLIP], {"reference": self.CLIP})))
+
+    def test_brand_extract_kit_can_feed_apply_kit(self):
+        pipeline = self.s["pipeline"]
+        steps = pipeline.compile({
+            "name": "brand-chain",
+            "inputs": {"logo": "Image"},
+            "outputs": {"card": {"type": "Image", "from": "$card"}},
+            "steps": {
+                "kit": {"use": "design.brand.extract-kit", "in": "$inputs.logo"},
+                "card": {"use": "design.brand.apply-kit", "in": {"source": "$inputs.logo", "kit": "$kit"}},
+            },
+        })
+        self.assertEqual([s["block_id"] for s in steps], ["design.brand.extract-kit", "design.brand.apply-kit"])
+        self.assertEqual(steps[1]["wires"], {"source": ("input",), "kit": ("step", 0, "kit")})
+
+        # Also accepts a raw Image reference directly on kit without wire.type-mismatch
+        raw_steps = pipeline.compile({
+            "name": "brand-raw",
+            "inputs": {"logo": "Image"},
+            "outputs": {"card": {"type": "Image", "from": "$card"}},
+            "steps": {
+                "card": {"use": "design.brand.apply-kit", "in": {"source": "$inputs.logo", "kit": "$inputs.logo"}},
+            },
+        })
+        self.assertEqual(len(raw_steps), 1)
+
+        plan = pipeline.plan("design.brand.restyle", [FIXTURE])
+        self.assertEqual(plan["outputs"], {"kit": "Archive", "card": "Image"})
+
 
 class Errors(unittest.TestCase):
     def setUp(self):
@@ -440,6 +523,47 @@ class Errors(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             self.assertEqual(cli.main(["plan", "image.geometry.scale", "--factor=3", FIXTURE]), 0)
             self.assertIn("factor=3", out.getvalue())
+
+    def test_cli_reads_numbers_as_people_type_them(self):
+        cli = self.s["interface"]
+        for args, shown in ((["image.geometry.resize", "--width", "0512"], "width=512"),
+                            (["image.geometry.resize", "--width", "08"], "width=8"),
+                            (["image.geometry.resize", "--width", "1e3"], "width=1000"),
+                            (["image.geometry.crop", "--aspect", "5e-1"], "aspect=0.5"),
+                            (["image.geometry.crop", "--aspect", "0.8"], "aspect=0.8")):
+            with self.subTest(args=args), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(cli.main(["plan", args[0], FIXTURE, *args[1:]]), 0)
+                self.assertIn(shown, out.getvalue())
+
+    def test_cli_checks_single_and_double_bounds_before_rendering(self):
+        cli = self.s["interface"]
+        for tool, flag, value, message in (("document.pdf.crop", "left", "-1", "at least 0"),
+                                           ("video.timeline.split-scenes", "min_seconds", "-1", "between 0 and 3600"),
+                                           ("video.timeline.split-scenes", "threshold", "101", "between 1 and 100")):
+            with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(cli.main(["plan", tool, FIXTURE, f"--{flag}={value}"]), 1)
+                self.assertIn(message, err.getvalue())
+
+    def test_cli_rejects_non_decimal_and_non_finite_numbers(self):
+        for text in ("0x10", "1_0", ".inf", "1e999", "nan"):
+            with self.subTest(text=text), contextlib.redirect_stderr(io.StringIO()) as err:
+                args = ["plan", "image.geometry.crop", FIXTURE, "--aspect", text]
+                self.assertEqual(self.s["interface"].main(args), 1)
+                self.assertIn(f"aspect takes one number, got '{text}'", err.getvalue())
+
+    def test_cli_refuses_a_ratio_or_clock_time_for_a_number(self):
+        cli = self.s["interface"]
+        for args, hint in ((["image.geometry.crop", "--aspect", "1:1"], "1 is square"),
+                           (["image.geometry.crop", "--aspect", "16:9"], "1.78 is 16:9"),
+                           (["audio.master.compress", "--ratio", "4:1"], "ratio is"),
+                           (["video.timeline.trim", "--start", "1:30"], "in seconds")):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(cli.main(["plan", args[0], FIXTURE, *args[1:]]), 1)
+                self.assertIn(f"{args[1][2:]} takes one number, got '{args[2]}'", err.getvalue())
+                self.assertIn(hint, err.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:  # a text setting keeps its ratio as typed
+            self.assertEqual(cli.main(["plan", "image.geometry.pad", FIXTURE, "--aspect", "1:1"]), 0)
+            self.assertIn("aspect=1:1", out.getvalue())
 
     def test_wrong_type_is_a_wire_error(self):
         self.assertEqual(error_code(self.compile(["analyze.properties", "filter.blur"])), "wire.type-mismatch")
@@ -734,6 +858,220 @@ class DuplicateKeys(unittest.TestCase):
             self.assertEqual(result.stdout.count("duplicate key 'extra'"), 3, result.stdout)
 
 
+class LinkedPictures(unittest.TestCase):
+    """An SVG enters the store with the pictures next to it (docs/rfcs/0003)."""
+
+    def setUp(self):
+        self.outer = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.outer)
+        self.folder = os.path.join(self.outer, "art")
+        os.makedirs(os.path.join(self.folder, "sub"))
+        self.pipeline = system_with(state_dir=os.path.join(self.outer, "state"))["pipeline"]
+        with open(FIXTURE, "rb") as f:
+            self.png = f.read()
+        self.save("photo.png", self.png)
+
+    def save(self, name, content):
+        with open(os.path.join(self.folder, name), "wb") as f:
+            f.write(content if isinstance(content, bytes) else content.encode())
+
+    def stored(self, body, encoding="utf-8", whole=False):
+        """The text of card.svg, the text a tool gets for it, and the warnings."""
+        text = body if whole else (
+            '<?xml version="1.0"?>\r\n<!DOCTYPE svg [<!ENTITY pic "<image href=\'photo.png\'/>"><!ENTITY f "photo.png">]>'
+            '<svg xmlns="http://www.w3.org/2000/svg" xmlns:svg="http://www.w3.org/2000/svg" xmlns:xl="http://www.w3.org/1999/xlink" '
+            f'xmlns:xlink="http://www.w3.org/1999/xlink">{body}</svg>\n')
+        self.save("card.svg", text.encode(encoding))
+        _, _, _, (ref,), (warnings,) = self.pipeline._prepare("vector.render.raster", [os.path.join(self.folder, "card.svg")], None, None)
+        with open(ref["path"], "rb") as f:
+            return text, f.read().decode(encoding), warnings
+
+    def uri(self, content, kind="image/png"):
+        return f"data:{kind};base64," + base64.b64encode(content).decode()
+
+    def test_every_way_to_write_the_link(self):
+        for name in ("a b.png", "50% & \u062a.PNG", "sub/photo.png", "wrong.jpg"):
+            self.save(name, self.png)
+        for link in ("photo.png", "./photo.png", "a b.png", "a%20b.png", "photo.png?v=1#x", "50% &amp; \u062a.PNG", "sub/photo.png",
+                     "sub/../photo.png", ".\\photo.png", "wrong.jpg", "&f;"):
+            for tag in ('<image x="1" href="{}" width="9"/>', "<image xlink:href = '{}'></image>", '<image xl:href="{}"/>', '<svg:image a=">" href="{}"/>',
+                        '<image a="\u00a0href=\'photo.png\' " href="{}"/>', '<image href="{}" xlink:href="gone.png"/>', '<filter><feImage href="{}"/></filter>'):
+                with self.subTest(link=link, tag=tag):
+                    text, found, warnings = self.stored(tag.format(link))
+                    before, _, after = tag.partition("{}")
+                    self.assertEqual(found, text.replace(tag.format(link), before + self.uri(self.png) + after))
+                    self.assertEqual(warnings, [])
+
+    # Complete one-pixel images, also used to test truncation.
+    JPEG = base64.b64decode("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIs"
+                            "IxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAP/EABQQAQAA"
+                            "AAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP//Z")
+    GIF = base64.b64decode("R0lGODdhAQABAIEAAICAgAAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==")
+    WEBP = base64.b64decode("UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAdQwAIWsP+BiOh/AAA=")
+
+    def test_truncated_pictures_stay_linked_with_a_warning(self):
+        for content, size in ((self.png, 8), (self.JPEG, 3), (self.GIF, 4), (self.WEBP, 12)):
+            for truncated in (content[:size], content[:16], content[:-1]):
+                with self.subTest(signature=content[:4], length=len(truncated)):
+                    self.save("broken.png", truncated)
+                    text, found, warnings = self.stored('<image href="broken.png"/>')
+                    self.assertEqual(found, text)
+                    self.assertEqual(len(warnings), 1)
+                    self.assertIn("broken.png", warnings[0])
+                    self.assertIn("incomplete", warnings[0])
+
+    def test_every_kind_of_picture(self):
+        for name, content, kind in (("a.jpg", self.JPEG, "image/jpeg"), ("a.gif", self.GIF, "image/gif"),
+                                    ("a.webp", self.WEBP, "image/webp"), ("a.svg", b"<svg/>", "image/svg+xml")):
+            self.save(name, content)
+            with self.subTest(name=name):
+                self.assertIn(f'href="{self.uri(content, kind)}"/>', self.stored(f'<image href="{name}"/>')[1])
+        self.assertIn(self.uri(b"<svg/>", "image/svg+xml") + '#b(1,2)%22"/>', self.stored('<image href="a.svg#b(1,2)&quot;"/>')[1])
+
+    def test_namespaces_distinguish_svg_images_and_xlink_attributes(self):
+        body = ('<g xmlns:xlink="urn:metadata"><image xlink:href="metadata.png" xl:href="photo.png"/></g>'
+                '<image xlink:href="photo.png"/>'
+                '<g xmlns="urn:metadata"><image href="metadata.png"/>'
+                '<svg:feImage xl:href="photo.png"/></g>'
+                '<image xmlns="" href="metadata.png"/>')
+        text, found, warnings = self.stored(body)
+        self.assertEqual((found, warnings), (text.replace('="photo.png"/>', f'="{self.uri(self.png)}"/>'), []))
+
+    def test_xml_base_uses_the_inherited_relative_directory(self):
+        self.save("sub/photo.png", self.GIF)
+        self.save("sub/50% sample.png", self.GIF)
+        body = ('<svg xmlns="http://www.w3.org/2000/svg" xml:base="sub/">'
+                '<g xml:base="drawing.svg?v=1"><image href="photo.png"/>'
+                '<image href="50%25%20sample.png?revision=2"/></g>'
+                '<g xml:base="../"><image href="photo.png"/></g></svg>')
+        text, found, warnings = self.stored(body, whole=True)
+        gif = self.uri(self.GIF, "image/gif")
+        self.assertEqual(found, text.replace("photo.png", gif, 1).replace("50%25%20sample.png?revision=2", gif)
+                         .replace("photo.png", self.uri(self.png)))
+        self.assertEqual(warnings, [])
+
+    def test_nonlocal_xml_bases_leave_images_linked(self):
+        for base in ("https://example.com/art/", "//example.com/art/", "file:///art/", "/art/", "%2Fart/"):
+            with self.subTest(base=base):
+                text, found, warnings = self.stored(f'<g xml:base="{base}"><image href="photo.png"/></g>')
+                self.assertEqual((found, warnings), (text, []))
+        text, found, warnings = self.stored('<g xml:base="../"><image href="photo.png"/></g>')
+        self.assertEqual(found, text)
+        self.assertIn("outside the folder", warnings[0])
+
+    def test_other_text_stays_as_it_is(self):
+        for body in (f'<image href="{self.folder}/photo.png"/>', '<image href="https://example.com/photo.png"/>', '<image href=""/>',
+                     '<image href="//example.com/photo.png"/>', '<image href="#photo.png"/>', '<image href="data:image/png;base64,AAAA"/>',
+                     '<a href="gone.png"/>', '<use href="gone.png"/>', '<!-- <image href="photo.png"/> -->' * 9,
+                     '<style><![CDATA[ <image href="photo.png"/> ]]></style>', '<imagery href="photo.png"/>', '<?x <image href="photo.png"/> ?>',
+                     '<image data-href="photo.png"/>', "<path/>"):
+            with self.subTest(body=body):
+                text, found, warnings = self.stored(body)
+                self.assertEqual((found, warnings), (text, []))
+        for whole in ('<!DOCTYPE svg [<!ATTLIST image href CDATA "photo.png">]><svg><image/></svg>', '<svg><image href="data:,"/><unclosed>',
+                      '<svg><image data-href="a.png" href="DATA:,"/>', '<svg><image href="/a.png"/><image href="file:///a.png"/>'):
+            text, found, warnings = self.stored(whole, whole=True)
+            self.assertEqual((found, warnings), (text, []))
+
+    def test_a_picture_that_stays_a_link_is_named_with_the_reason(self):
+        outside, neither = "it is outside the folder of the SVG", "it is not a PNG, JPEG, GIF, WebP or SVG picture"
+        self.save("../outside.png", self.png)
+        self.save("large.png", self.png.ljust(7_000_001, b"0"))
+        self.save("junk.png", b"not a picture")
+        self.save("page.svg", b"<html/>")
+        self.save("latin.svg", b"<?xml version='1.0' encoding='ISO-8859-1'?><svg>\xe9</svg>")
+        os.makedirs(os.path.join(self.folder, "folder.png"))
+        for link, reason in (("gone.png", "there is no such file"), ("%00.png", "there is no such file"), ("folder.png", "it is not a file"),
+                             ("../outside.png", outside), ("%2e%2e/outside.png", outside), ("%2Fphoto.png", outside), ("%5C%5Chost%5Ca.png", outside),
+                             ("large.png", "it is over 7 MB"), ("junk.png", neither), ("page.svg", neither),
+                             ("latin.svg", "it is an SVG that is not saved as UTF-8"), ("card.svg", "it is an SVG that needs other files itself")):
+            with self.subTest(link=link):
+                text, found, warnings = self.stored(f'<image href="{link}"/>' * 2 + '<image href="photo.png"/>')
+                self.assertEqual(found, text.replace('/><image href="photo.png"/></svg>', f'/><image href="{self.uri(self.png)}"/></svg>'))
+                self.assertEqual(warnings, [f"The picture {link} was not put into the SVG: {reason}."])
+        text, found, warnings = self.stored("&pic;")
+        self.assertEqual((found, warnings), (text, ["The picture photo.png was not put into the SVG: it is written inside a DOCTYPE entity."]))
+        open_file = open
+        with mock.patch("builtins.open", side_effect=lambda name, *a, **k: (_ for _ in ()).throw(PermissionError(name))
+                        if str(name).endswith("photo.png") else open_file(name, *a, **k)):
+            text, found, warnings = self.stored('<image href="photo.png"/>')
+        self.assertEqual((found, warnings), (text, ["The picture photo.png was not put into the SVG: it cannot be read."]))
+
+    def test_nothing_outside_the_folder_is_looked_at(self):
+        self.save("../outside.png", self.png)
+        with mock.patch("os.path.isfile", wraps=os.path.isfile) as isfile, mock.patch("os.path.exists", wraps=os.path.exists) as exists, \
+                mock.patch("os.path.realpath", wraps=os.path.realpath) as realpath:
+            for link in ("../outside.png", "%2e%2e%2foutside.png", "%2F%2Fexample.com%2Fa.png", "%5C%5Cexample.com%5Ca.png", "sub/../../outside.png"):
+                self.assertIn("outside the folder", self.stored(f'<image href="{link}"/>')[2][0])
+            looked = [str(call.args[0]) for looks in (isfile, exists, realpath) for call in looks.call_args_list]
+        self.assertFalse([path for path in looked if "outside.png" in path or "example.com" in path])
+
+    def test_symlinks_only_work_inside_the_folder(self):
+        self.save("../outside.png", self.png)
+        try:
+            os.symlink(os.path.join(self.outer, "outside.png"), os.path.join(self.folder, "out.png"))
+            os.symlink(self.outer, os.path.join(self.folder, "up"))
+            os.symlink("photo.png", os.path.join(self.folder, "in.png"))
+        except OSError:
+            self.skipTest("no permission to make symlinks")
+        for link in ("out.png", "up/outside.png"):
+            text, found, warnings = self.stored(f'<image href="{link}"/>')
+            self.assertEqual((found, warnings), (text, [f"The picture {link} was not put into the SVG: it is outside the folder of the SVG."]))
+        self.assertIn(self.uri(self.png), self.stored('<image href="in.png"/>')[1])
+
+    def test_all_pictures_together_have_a_limit(self):
+        self.save("half.png", self.png.ljust(6_000_000, b"0"))
+        for use, words in (("half.png", "The picture half.png was not put into the SVG every time:"), ("half.png?{}", "The picture half.png?6 was not put into the SVG:")):
+            _, found, warnings = self.stored("".join(f'<image href="{use.format(i)}"/>' for i in range(9)) + '<image href="photo.png"/>')
+            self.assertEqual((found.count("base64,"), found.count("half.png")), (7, 3))
+            self.assertEqual(warnings[0], f"{words} the linked pictures are over 40 MB together.")
+
+    def test_warnings_are_few_short_and_safe_to_print(self):
+        _, _, warnings = self.stored("".join(f'<image href="{i}\u009b{"x" * 999}.png"/>' for i in range(50)))
+        self.assertEqual((len(warnings), warnings[-1]), (21, "30 more pictures were not put into the SVG."))
+        self.assertTrue(all(warning.isprintable() and len(warning) < 300 for warning in warnings))
+
+    def test_other_encodings(self):
+        text, found, warnings = self.stored('<title>\u7268\u6665</title><image href="photo.png"/>', "utf-16")
+        self.assertEqual((found, len(warnings)), (text, 1))
+        self.assertIn("save it as UTF-8", warnings[0])
+        text = '<?xml version="1.0" encoding="{}"?><svg><title>{}</title><image href="photo.png"/></svg>'
+        latin = text.format("ISO-8859-1", "\u00e9")
+        self.assertEqual(self.stored(latin, "latin-1", whole=True)[1:], (latin.replace("photo.png", self.uri(self.png)), []))
+        for broken, encoding in ((text.format("Shift_JIS", "\u65e5"), "shift_jis"), (text.format("UTF-8", "&nbsp;"), "utf-8"), ('<svg><image href="photo.png">', "utf-8")):
+            with self.subTest(broken=broken):
+                _, found, warnings = self.stored(broken, encoding, whole=True)
+                self.assertEqual((found, len(warnings)), (broken, 1))
+                self.assertIn("not valid XML", warnings[0])
+
+    def test_a_linked_svg_is_embedded_only_when_it_needs_no_other_file(self):
+        def warnings(logo):
+            self.save("logo.svg", logo)
+            _, found, warnings = self.stored('<image href="logo.svg"/>')
+            self.assertEqual(self.uri(logo.encode(), "image/svg+xml") in found, not warnings)
+            return warnings
+
+        for body in ('<use href="#a"/>', '<image xlink:href=" DATA:image/png;base64,AA"/>', '<a href="https://example.com"/>', '<path fill="url(#a)"/>',
+                     '<path style="fill:url( \'#a\' )"/>', "<style>@font-face{src:url(data:font/ttf;base64,AA)}</style>",
+                     "<style>@namespace s url(http://www.w3.org/2000/svg);</style>", "<title>url(x.png) @import</title>",
+                     '<animate attributeName="x" to="a.png"/>', '<animate attributeName="href" values="#a;#b"/>', "<style>a{font-family:'A\\20 B\\110000 '}</style>",
+                     f'<style>{"/" * 8176} a{{fill:url(data:,)}}</style>'):
+            with self.subTest(body=body[:80]):
+                self.assertEqual(warnings(f'<svg xmlns:xlink="x">{body}</svg>'), [])
+        self.assertEqual(warnings('<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg/>'), [])
+        for logo in ('<svg><image href="card.svg"/></svg>', '<svg><image href="logo.svg"/></svg>', '<svg><use x:href="https://example.com/a.svg#a"/></svg>',
+                     '<svg><image href="/etc/hostname"/></svg>', '<svg><path fill="url(a.svg#b)"/></svg>', '<svg><path style="fill:URL( &quot;a.svg&quot; )"/></svg>',
+                     '<svg><g aria-label="(see *.png /*)"/><path fill="url(a.svg#b)"/></svg>', '<svg><style>a{content:"/*"}b{fill:url(a.svg#b)}</style></svg>',
+                     "<svg><style>@import 'a.css';</style></svg>", "<svg><style>a{b:u\\72 l(a.png)}</style></svg>", "<svg><style><![CDATA[a{b:url(a.png)}]]></style></svg>",
+                     "<svg><style>a{b:u<?x y?>rl(a.png)}</style></svg>", '<svg><style>a{b:image-set("a.png" 1x)}</style></svg>',
+                     f'<svg><style>{"/" * 8180} a{{fill:url(a.svg#b)}}</style></svg>', f'<svg><style>{"/" * 8187}url(a.svg#b)</style></svg>',
+                     '<svg><set attributeName="xlink:href" to="a.png"/></svg>', '<?xml-stylesheet href="a.css"?><svg/>', '<svg xml:base="sub/"/>',
+                     '<!DOCTYPE svg [<!ENTITY a SYSTEM "a.txt">]><svg>&a;</svg>', '<!DOCTYPE svg SYSTEM "a.dtd"><svg/>', '<svg><video poster="a.png"/></svg>',
+                     '<!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd"><svg>&nbsp;</svg>'):
+            with self.subTest(logo=logo[:120]):
+                self.assertEqual(warnings(logo), ["The picture logo.svg was not put into the SVG: it is an SVG that needs other files itself."])
+
+
 class Cache(unittest.TestCase):
     def test_failed_write_preserves_cached_results(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -819,6 +1157,47 @@ class Cache(unittest.TestCase):
             step = plan["steps"][0]
             self.assertEqual((step["in_type"], step["out_type"]), (kind, kind))
 
+    def test_every_run_warns_about_a_picture_that_stays_a_link(self):
+        with tempfile.TemporaryDirectory() as folder:
+            paths = [os.path.join(folder, name) for name in ("card.svg", "plain.svg")]
+            for path, body in zip(paths, ('<image href="gone.png"/>', "")):
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(f'<svg xmlns="http://www.w3.org/2000/svg">{body}</svg>')
+            s = system_with(state_dir=folder)
+
+            def execute(step, inputs):
+                return {"outputs": {step["out_port"]: inputs[step["in_port"]]}, "cached": True, "seconds": 0, "provider": "x", "upstream_version": "1"}
+
+            with mock.patch.object(s["executor"], "execute", side_effect=execute), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertEqual(s["interface"].main(["run", "vector.svg.normalize", *paths, "-o", os.path.join(folder, "out")]), 0)
+            self.assertEqual(out.getvalue().count("was not put into the SVG"), 1)
+            self.assertIn("card.svg: The picture gone.png was not put into the SVG: there is no such file.", out.getvalue())
+
+    def test_only_svg_tools_get_the_pictures_and_edits_are_noticed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            shutil.copy(FIXTURE, os.path.join(folder, "photo.png"))
+            svg = os.path.join(folder, "card.svg")
+            with open(svg, "w", encoding="utf-8") as f:
+                f.write('<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9"><image href="photo.png" width="9" height="9"/></svg>')
+            s = system_with(state_dir=folder)
+
+            def key(target):
+                with mock.patch.object(s["executor"], "lookup", wraps=s["executor"].lookup) as lookup:
+                    s["pipeline"].plan(target, [svg])
+                return next(iter(lookup.call_args.args[1].values()))["hash"]
+
+            with open(svg, "rb") as f:
+                original = "sha256:" + hashlib.sha256(f.read()).hexdigest()
+            self.assertEqual(key("media.hash.checksum"), original)
+            before = key("vector.render.raster")
+            self.assertNotEqual(before, original)
+            self.assertEqual(key("vector.render.raster"), before)
+            with open(os.path.join(folder, "photo.png"), "ab") as f:
+                f.write(b"edited")
+            self.assertNotEqual(key("vector.render.raster"), before)
+            self.assertEqual(key("media.hash.checksum"), original)
+            self.assertEqual(os.listdir(s["store"].work), [])
+
     def test_signing_credentials_stay_out_of_the_store(self):
         with tempfile.TemporaryDirectory() as folder:
             path = os.path.join(folder, "private.pem")
@@ -828,6 +1207,38 @@ class Cache(unittest.TestCase):
             with mock.patch.object(s["store"], "put", wraps=s["store"].put) as put:
                 s["pipeline"].plan("media.provenance.sign", [FIXTURE], {"key_path": path, "cert_path": path})
                 put.assert_called_once_with(FIXTURE, "Image")
+
+    def test_attachment_names_and_extra_file_contents_affect_cache(self):
+        pdf = os.path.join(ROOT, "conformance", "fixtures", "document", "sample.pdf")
+        calls = []
+
+        def attach(method, params):
+            calls.append(params["settings"])
+            out = shutil.copy(pdf, os.path.join(params["output_dir"], "document.pdf"))
+            return {"outputs": {"document": {"path": out, "format": "pdf"}}}
+
+        with tempfile.TemporaryDirectory() as folder:
+            for name in ("one.csv", "two.csv", "Q1, Q2.csv"):
+                with open(os.path.join(folder, name), "wb") as stream:
+                    stream.write(b"same")
+            system = system_with(state_dir=folder)
+            target, files = "document.pdf.attach", [pdf]
+            settings = {"file": "one.csv", "extra_files": "Q1, Q2.csv"}
+            env = {"workspace": folder}
+            with mock.patch.object(system["runtime"], "session") as session:
+                session.return_value.call.side_effect = attach
+                run = system["pipeline"].run
+                run(target, files, settings, constraints=env)
+                run(target, files, settings, constraints=env)
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(calls[0]["_input_names"][1:], ["one.csv", "Q1, Q2.csv"])
+                run(target, files, {**settings, "file": "two.csv"}, constraints=env)
+                self.assertEqual(len(calls), 2)
+                with open(os.path.join(folder, "Q1, Q2.csv"), "wb") as stream:
+                    stream.write(b"changed")
+                run(target, files, settings, constraints=env)
+                self.assertEqual(len(calls), 3)
+                self.assertNotEqual(calls[0]["extra_files"], calls[2]["extra_files"])
 
     def test_pdf_bookmarks_follow_names_per_input_and_in_cache(self):
         pdf = os.path.join(ROOT, "conformance", "fixtures", "document", "sample.pdf")

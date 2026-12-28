@@ -1,0 +1,12 @@
+capability: video.audio.match-mix
+version: 1.0.0
+summary: Match a video's sound to the mix of a reference video, or to a saved sound blueprint, keeping its picture and timing.
+inputs:
+  video:     { type: Video, primary: true }
+  reference: { type: Any, optional: true, description: "the video whose sound profile should be matched; a saved sound blueprint can be given here instead" }
+  blueprint: { type: Data, optional: true, description: "a sound blueprint saved earlier, used instead of analyzing a reference video" }
+outputs:
+  video: { type: Video, primary: true }
+settings:
+  strength: { type: number, minimum: 0.0, maximum: 1.0, default: 0.85, description: "how far to move toward the reference sound, 0 keeps the original mix" }
+deterministic: true

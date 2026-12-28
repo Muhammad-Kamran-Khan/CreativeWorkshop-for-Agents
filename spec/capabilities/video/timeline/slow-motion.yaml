@@ -1,0 +1,13 @@
+capability: video.timeline.slow-motion
+version: 1.0.0
+summary: Turn an ordinary video into smooth slow motion by drawing the missing pictures in between, so that it does not stutter.
+inputs:
+  video: { type: Video, primary: true, description: "a short clip works best; trim it first" }
+outputs:
+  video: { type: Video, primary: true, description: "longer, with even movement" }
+settings:
+  speed: { type: number, minimum: 0.05, maximum: 0.95, default: 0.5, description: "0.5 is half speed, 0.25 a quarter; the slower, the more has to be drawn" }
+  method: { type: string, enum: [smooth, blend, repeat], default: smooth, description: "smooth follows the movement and takes minutes; blend fades from picture to picture and is quick; repeat only shows pictures longer. Films with enough pictures need none of these" }
+  fps: { type: number, minimum: 0, maximum: 120, default: 0, description: "pictures per second of the result; 0 keeps those of the video, at most 60" }
+  sound: { type: string, enum: [stretch, mute], default: stretch, description: "stretch slows the sound down without making it deeper" }
+deterministic: true

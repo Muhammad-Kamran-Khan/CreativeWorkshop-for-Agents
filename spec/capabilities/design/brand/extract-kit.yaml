@@ -1,0 +1,12 @@
+capability: design.brand.extract-kit
+version: 1.0.0
+title: Extract a brand kit from an image
+summary: Extract colors from a logo or screenshot and export a swatch sheet, contrast ratios, CSS variables and DTCG design tokens.
+inputs:
+  image: { type: Image, primary: true }
+outputs:
+  kit: { type: Archive, primary: true }
+settings:
+  brand_name: { type: string, default: "", description: "optional brand name shown on the specimen sheet and token metadata" }
+  mode: { type: string, enum: [auto, light, dark], default: auto, description: "preferred primary surface theme for the kit" }
+deterministic: true

@@ -1,0 +1,20 @@
+recipe: video.social.visual-delivery-kit
+version: 1.0.0
+summary: Deliver a visual-first clip in vertical, square, portrait-feed and widescreen formats, with matching covers and a vertical upload report; no automatic captions or cropped subjects.
+inputs: { clip: Video }
+outputs:
+  vertical:      { type: Video, from: $vertical }
+  square:        { type: Video, from: $square }
+  portrait-feed: { type: Video, from: $portrait }
+  widescreen:    { type: Video, from: $wide }
+  vertical-cover: { type: Image, from: $vertical-cover }
+  widescreen-cover: { type: Image, from: $wide-cover }
+  vertical-check: { type: Data, from: $check }
+steps:
+  vertical: { use: video.transform.reframe, in: $inputs.clip, with: { aspect: "9:16", mode: blur, width: 1080 } }
+  square:   { use: video.transform.reframe, in: $inputs.clip, with: { aspect: "1:1", mode: blur, width: 1080 } }
+  portrait: { use: video.transform.reframe, in: $inputs.clip, with: { aspect: "4:5", mode: blur, width: 1080 } }
+  wide:     { use: video.transform.reframe, in: $inputs.clip, with: { aspect: "16:9", mode: blur, width: 1920 } }
+  vertical-cover: { use: video.frames.thumbnail, in: $vertical }
+  wide-cover:     { use: video.frames.thumbnail, in: $wide }
+  check: { use: video.analyze.social-ready, in: $vertical, with: { on_fail: report } }

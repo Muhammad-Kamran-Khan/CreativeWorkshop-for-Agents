@@ -1,0 +1,10 @@
+capability: 3d.format.optimize
+version: 1.0.0
+title: Optimize a 3D model for the web
+summary: Tidy a 3D model for faster loading by merging and reordering its data, saved as GLB.
+inputs:
+  mesh: { type: Mesh, primary: true, description: "self-contained GLB or glTF, or OBJ without external materials" }
+outputs:
+  mesh: { type: Mesh, primary: true }
+settings: {}
+deterministic: true

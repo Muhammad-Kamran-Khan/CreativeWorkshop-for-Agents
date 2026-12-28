@@ -9,14 +9,16 @@ forms:
 - cli
 - library
 integration: cli
-install: npm install -g gltfpack
+install: SHA256-verified gltfpack binary from the v1.3 release
 activity:
   stars: 9548
   last_push: '2026-12-13'
   latest_release: v1.3
   archived: false
-status: triaged
-could_add:
+status: integrated
+selected_for:
+- 3d.format.optimize
 - 3d.format.compress
+could_add:
 - 3d.mesh.decimate
-notes: '3d-animation: Used through glTF-Transform already; gltfpack is a one-shot alternative'
+notes: Optimizes and compresses self-contained 3D models without a Node.js installation.

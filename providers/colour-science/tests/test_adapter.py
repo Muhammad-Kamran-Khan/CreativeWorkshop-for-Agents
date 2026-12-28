@@ -170,6 +170,59 @@ class ColourScienceTests(unittest.TestCase):
         self.assertEqual(result.getpixel((4, 4)), (0, 0, 255))
         self.assertEqual(round(result.info["dpi"][0]), 300)
 
+    INVERT = "".join(f"{1 - r}.0 {1 - g}.0 {1 - b}.0\n" for b in (0, 1) for g in (0, 1) for r in (0, 1))
+
+    def lut(self, text, name="look.cube", encoding="utf-8"):
+        path = os.path.join(self.tmp, name)
+        with open(path, "w", encoding=encoding) as f:
+            f.write(text)
+        return path
+
+    def refusals(self, path):
+        """What applying and converting a LUT say about it."""
+        photo = os.path.join(self.tmp, "photo.png")
+        Image.new("RGB", (4, 4), "red").save(photo)
+        replies = self.call(
+            {"method": "invoke", "params": {"capability": "image.adjust.apply-lut@1", "settings": {"lut_path": path},
+                                            "inputs": {"image": {"path": photo}}, "output_dir": self.tmp}},
+            {"method": "invoke", "params": {"capability": "color.lut.convert@1", "settings": {"format": "csp"},
+                                            "inputs": {"lut": {"path": path}}, "output_dir": self.tmp}})
+        return [reply["error"]["message"] for reply in replies]
+
+    def test_reads_titles_in_any_encoding(self):
+        for encoding in ("utf-8", "cp1252", "utf-16"):
+            for name in ("look.cube", "LOOK.CUBE", "caf\u00e9.cube"):
+                with self.subTest(encoding=encoding, name=name):
+                    path = self.lut('TITLE "\u00c9t\u00e9"\nLUT_3D_SIZE 2\n' + self.INVERT, name, encoding)
+                    result = self.grade(Image.new("RGB", (4, 4), (255, 0, 0)), {"lut_path": path})
+                    self.assertEqual(result.getpixel((1, 1)), (0, 255, 255))
+
+    def test_damaged_luts_are_refused(self):
+        whole = "LUT_3D_SIZE 2\n" + self.INVERT
+        for text, message in ((whole.replace("1.0", "nan", 1), "not numbers"), (whole.replace("1.0", "inf", 1), "not numbers"),
+                              (whole[:-20], "damaged or incomplete"), ("<html>Not found</html>", "damaged or incomplete"), ("", "damaged or incomplete")):
+            with self.subTest(text=text[:40]):
+                for refusal in self.refusals(self.lut(text)):
+                    self.assertIn(message, refusal)
+                    self.assertIn("'look.cube'", refusal)
+
+    def test_names_the_formats_it_reads(self):
+        for refusal in self.refusals(self.lut("0 512 1023\n0 0 0\n", "look.3dl")):
+            self.assertIn("Export the look as one of: .cube", refusal)
+
+    def test_spi3d_refuses_a_wider_range(self):
+        path = self.lut("LUT_3D_SIZE 2\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 4 4 4\n" + self.INVERT)
+        reply = self.call({"method": "invoke", "params": {
+            "capability": "color.lut.convert@1", "settings": {"format": "spi3d"},
+            "inputs": {"lut": {"path": path}}, "output_dir": self.tmp}})[0]
+        self.assertIn("covers 0 to 4: choose cube or csp", reply["error"]["message"])
+
+    def test_a_spec_written_by_powershell_is_read(self):
+        path = self.lut('{"preset": "cool"}', "look.json", "utf-16")
+        reply = self.call({"method": "invoke", "params": {
+            "capability": "color.lut.create@1", "inputs": {"spec": {"path": path}}, "output_dir": self.tmp}})[0]
+        self.assertEqual(reply["result"]["outputs"]["lut"]["props"]["preset"], "cool")
+
     def test_every_part_of_a_large_photo_is_graded_alike(self):
         # Large photos are graded in blocks: the same column has to look the same from top to bottom.
         column = Image.linear_gradient("L").rotate(90).resize((700, 1)).convert("RGB")

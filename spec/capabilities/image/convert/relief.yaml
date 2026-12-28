@@ -1,0 +1,18 @@
+capability: image.convert.relief
+version: 1.0.0
+summary: Turn a photo or drawing into a 3D plate to print or mill, as a raised relief or as a lithophane that shows the photo when lit from behind.
+inputs:
+  image: { type: Image, primary: true, description: "a photo, a drawing or a depth map; transparent parts stay flat" }
+outputs:
+  mesh: { type: Mesh, primary: true, description: "a closed solid with a flat back, in millimetres" }
+settings:
+  kind: { type: string, enum: [relief, lithophane], default: relief, description: "relief raises bright parts; lithophane makes dark parts thicker, so that light from behind shows the photo" }
+  width: { type: number, minimum: 5, maximum: 2000, default: 100, description: "length of the longer side in millimetres" }
+  depth: { type: number, minimum: 0.1, maximum: 200, default: 3, description: "height of the relief above its base plate in millimetres" }
+  base: { type: number, minimum: 0.1, maximum: 50, default: 0.8, description: "thickness of the plate where the relief is lowest, in millimetres" }
+  detail: { type: integer, minimum: 20, maximum: 1200, default: 400, description: "points along the longer side; more shows finer detail and makes a larger file" }
+  smooth: { type: number, minimum: 0, maximum: 10, default: 0.5, description: "soften grain and compression marks, which would become a rough surface" }
+  invert: { type: boolean, default: false, description: "swap high and low, for a mould or for dark lines that should stand out" }
+  full_range: { type: boolean, default: true, description: "stretch a pale picture so that it uses the whole depth" }
+  format: { type: string, enum: [stl, 3mf, glb, obj, ply], default: stl, description: "stl and 3mf open in printing programs" }
+deterministic: true

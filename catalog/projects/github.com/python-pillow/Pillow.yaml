@@ -25,6 +25,9 @@ claims:
   - image.adjust.threshold
   - image.adjust.tint
   - image.adjust.white-balance
+  - image.animated.extract-frames
+  - image.animated.assemble
+  - image.animated.color-adjust
   - image.filter.blur
   - image.filter.sharpen
   - image.filter.pixelate

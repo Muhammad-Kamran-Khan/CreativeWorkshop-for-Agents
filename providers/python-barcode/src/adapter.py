@@ -1,32 +1,79 @@
 """python-barcode provider: speaks provider-protocol@1 for SVG barcode generation."""
+import codecs
 import importlib.metadata
 import json
 import os
+import re
 import sys
+import unicodedata
 
 import barcode
+from PIL import ImageColor
 from barcode.writer import SVGWriter
 
 PROVIDER = "python-barcode"
 
 
+def _color(value, name):
+    """A colour that viewers understand. They paint an unknown one black, which can hide the bars."""
+    color = str(value).strip()
+    if name == "background" and color.lower() in ("transparent", "none"):
+        return "none"
+    if re.fullmatch(r"(?:[0-9a-fA-F]{3}){1,2}", color):     # typed without its #
+        color = "#" + color
+    if not re.fullmatch(r"#(?:[0-9a-fA-F]{3}){1,2}|[a-zA-Z]+", color) or (not color.startswith("#") and color.lower() not in ImageColor.colormap):
+        raise ValueError(f"{name} must be a hex colour such as #224488, got {value!r}")
+    return color
+
+
+def _same_color(first, second):
+    """Whether two colours are equal, however they are written: #fff is #ffffff."""
+    return second != "none" and ImageColor.getrgb(first) == ImageColor.getrgb(second)
+
+
+PRODUCT_CODES = ("ean13", "ean8", "upca")
+
+
+def _digits(text):
+    """Product codes are printed with spaces or hyphens, as in ISBN 978-3-16-148410-0, and typed on any keyboard."""
+    text = re.sub(r"[\s\u2010-\u2015-]", "", text)
+    return "".join(str(unicodedata.decimal(c)) if c.isdecimal() else c for c in text)
+
+
+def _read_text(path):
+    """PowerShell and Notepad also save UTF-16. Another encoding is not guessed: a wrong letter would only show after scanning."""
+    with open(path, "rb") as f:
+        data = f.read()
+    try:
+        return data.decode("utf-16" if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("the text is not in UTF-8. Save the file as UTF-8 and try again") from None
+
+
 def generate_barcode(inp, s, out_dir):
-    with open(inp, encoding="utf-8-sig") as f:
-        lines = f.read().strip().splitlines()
-    code_text = lines[0].strip() if lines else ""
-    if not code_text:
+    lines = [line.strip() for line in _read_text(inp).splitlines() if line.strip()]
+    if not lines:
         raise ValueError("barcode text input is empty")
+    if len(lines) > 1:
+        raise ValueError(f"a barcode holds one line, but the text has {len(lines)}. Make one barcode for each")
+    code_text = lines[0]
     symbology = str(s.get("symbology", "code128")).lower()
+    if symbology in PRODUCT_CODES:
+        code_text = _digits(code_text)
     cls = barcode.get_barcode_class(symbology)
     # Code 39 has no mandatory check character, and scanners read one as part of the data
     extra = {"add_checksum": False} if symbology == "code39" else {}
     instance = cls(code_text, writer=SVGWriter(), **extra)
+    foreground = _color(s.get("foreground", "#000000"), "foreground")
+    background = _color(s.get("background", "#ffffff"), "background")
+    if _same_color(foreground, background):
+        raise ValueError(f"the bars and the background are both {foreground}, so no scanner could read the barcode")
     opts = {
         "write_text": bool(s.get("write_text", True)),
-        "foreground": str(s.get("foreground", "#000000")),
-        "background": str(s.get("background", "#ffffff")),
+        "foreground": foreground,
+        "background": background,
     }
-    if symbology in ("ean13", "ean8", "upca") and len(code_text) > instance.digits:
+    if symbology in PRODUCT_CODES and len(code_text) > instance.digits:
         # the library drops the check digit and anything after it, then computes its own
         expected = instance.get_fullcode()
         if code_text != expected:

@@ -1,0 +1,15 @@
+capability: vector.convert.icon-font
+version: 1.0.0
+title: Turn SVG icons into an icon font
+summary: Turn a ZIP of SVG icons into an icon font for websites and apps, with WOFF2 and TTF files, a stylesheet, a list of codes and a preview page.
+inputs:
+  icons: { type: Archive, primary: true, description: "ZIP of SVG files, one per icon; the file name becomes the icon's name" }
+  codes: { type: Data, optional: true, description: "icons.json from an earlier run, so that every icon keeps its code when others are added or removed" }
+outputs:
+  archive: { type: Archive, primary: true }
+settings:
+  name:      { type: string, default: icons, description: "name of the font and of its files" }
+  prefix:    { type: string, default: icon, description: "start of each CSS class, such as icon-home" }
+  trim:      { type: boolean, default: false, description: "ignore the empty space around each drawing and make them all equally large; off keeps the size and place each icon has on its own canvas" }
+  ligatures: { type: boolean, default: true, description: "also show an icon when its name is typed in this font, such as home in a design app; for names in English letters, digits, - and _" }
+deterministic: true

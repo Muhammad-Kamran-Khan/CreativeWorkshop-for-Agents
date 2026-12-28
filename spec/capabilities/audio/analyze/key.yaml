@@ -1,0 +1,13 @@
+capability: audio.analyze.key
+version: 1.0.0
+summary: Estimate the musical key and scale of a song or melody (e.g. A minor), with its Camelot code and a confidence score.
+inputs:
+  audio:
+    type: Audio
+    primary: true
+outputs:
+  key:
+    type: Data
+    primary: true
+settings: {}
+deterministic: true

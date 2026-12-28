@@ -3,6 +3,7 @@
 This file is the whole adapter. It knows ColorAide and the protocol; it knows nothing about
 the rest of CreativeWorkshop.
 """
+import codecs
 import json
 import math
 import os
@@ -19,9 +20,20 @@ PROVIDER = "coloraide"
 
 # ---------------------------------------------------------------- helpers
 
+def _read_text(path):
+    """The text of a file. PowerShell and Notepad also save UTF-16, and older programs Windows-1252."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", "replace")
+
+
 def _read_json(path):
-    with open(path, encoding="utf-8-sig") as f:
-        return json.load(f)
+    return json.loads(_read_text(path))
 
 
 def _color(text):
@@ -33,8 +45,7 @@ def _color(text):
 
 def _read_gpl(path):
     """The palette file of GIMP, Inkscape and Krita: red, green, blue and an optional name on each line."""
-    with open(path, encoding="utf-8-sig", errors="replace") as f:
-        lines = f.read().splitlines()
+    lines = _read_text(path).splitlines()
     if not lines or not lines[0].startswith("GIMP Palette"):
         return None
     rows = [re.match(r"\s*(\d+)\s+(\d+)\s+(\d+)(?:\s+(.*\S))?", line) for line in lines[1:]]
@@ -363,6 +374,69 @@ def accessibility_contrast(params):
     return {"outputs": {"report": out}}
 
 
+CONTRAST_LEVELS = {"large-text": 3.0, "text": 4.5, "strict": 7.0}      # WCAG 2.1: AA large, AA and AAA
+
+
+def _readable(color, back, wanted):
+    """The closest lightness at which a colour stands out from the background, or None when none does."""
+    base, best = color.clone().set("alpha", 1).convert("oklch"), None
+    start = base["lightness"]
+
+    def at(lightness):
+        # Judge the colour that is saved, after it was fitted to the screen and rounded to a hex code.
+        return Color(_hex(_rgb8(_to_srgb(base.clone().set("lightness", lightness)))))
+
+    if at(start).contrast(back) >= wanted:
+        return at(start)
+    for end in (0.0, 1.0):
+        if at(end).contrast(back) < wanted:
+            continue
+        near, far = start, end
+        for _ in range(14):
+            middle = (near + far) / 2
+            near, far = (near, middle) if at(middle).contrast(back) >= wanted else (middle, far)
+        if best is None or abs(far - start) < abs(best - start):
+            best = far
+    return None if best is None else at(best)
+
+
+def accessibility_fix_contrast(params):
+    s = params["settings"]
+    entries = _load_palette(params["inputs"]["palette"]["path"])
+    back, wanted = _color(s["background"]), CONTRAST_LEVELS[s["level"]]
+    if back.alpha(nans=False) < 1:
+        raise ValueError("the background is see-through, so its contrast depends on what is behind it. "
+                         "Give the solid colour that people see")
+    back = Color(_hex(_rgb8(_to_srgb(back))))
+    swatches, changes = [], []
+    for color, item in entries:
+        # Compare displayed colours on both sides, including saved transparency.
+        swatch = _swatch(color, source=item)
+        if "alpha" in swatch:
+            swatch["alpha"] = float(color.alpha())
+        seen = Color.layer([_swatch_color(swatch)[0], back])
+        before = Color(_swatch(seen)["hex"])
+        old = before.contrast(back)
+        changed = old < wanted
+        if changed:
+            fixed = _readable(before, back, wanted)
+            if fixed is None:
+                most = max(Color(end).contrast(back) for end in ("black", "white"))
+                raise ValueError(f"no colour reaches {wanted:g}:1 on {back.to_string(hex=True)}: black or white gives at most "
+                                 f"{math.floor(most * 100) / 100:g}:1. Choose a lighter or darker background, or a lower level")
+            swatch = _swatch(fixed, source=item)
+        after = Color(swatch["hex"]) if changed else before
+        swatches.append(swatch)
+        changes.append({**({"name": swatch["name"]} if "name" in swatch else {}), "before": _swatch(before)["hex"],
+                        "after": _swatch(after)["hex"], "changed": changed, "ratio_before": math.floor(old * 100 + 1e-9) / 100,
+                        "ratio_after": math.floor(after.contrast(back) * 100 + 1e-9) / 100})
+    count = sum(change["changed"] for change in changes)
+    report = {"background": back.to_string(hex=True), "wanted_ratio": wanted, "changed": count, "colors": changes}
+    return {"outputs": {
+        "palette": _write_palette(params["output_dir"], swatches, {"changed": count, "background": report["background"]}),
+        "report": _write_json(params["output_dir"], "contrast", report, {"changed": count, "wanted_ratio": wanted})}}
+
+
 def accessibility_simulate_cvd(params):
     s = params["settings"]
     entries = _load_palette(params["inputs"]["palette"]["path"])
@@ -550,6 +624,7 @@ CAPABILITIES = {
     "color.generate.pattern": generate_pattern,
     "color.convert.values": convert_values,
     "color.accessibility.contrast": accessibility_contrast,
+    "color.accessibility.fix-contrast": accessibility_fix_contrast,
     "color.accessibility.simulate-cvd": accessibility_simulate_cvd,
     "color.palette.harmony": palette_harmony,
     "color.palette.scale": palette_scale,

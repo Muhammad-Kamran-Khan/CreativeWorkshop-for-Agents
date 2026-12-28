@@ -1,0 +1,14 @@
+recipe: video.social.spoken-rough-cut-kit
+version: 1.0.0
+summary: "Tighten pauses in a selected spoken clip and produce a vertical rough cut, cover, contact sheet and upload report."
+inputs: { clip: Video }
+outputs:
+  rough-cut: { type: Video, from: $edit }
+  cover: { type: Image, from: $cover }
+  overview: { type: Image, from: $sheet }
+  upload-check: { type: Data, from: $check }
+steps:
+  edit: { use: video.timeline.auto-clip, in: $inputs.clip, with: {"remove_silence":true,"aspect_ratio":"9:16","punch_in":true,"normalize_audio":true} }
+  cover: { use: video.frames.thumbnail, in: $edit }
+  sheet: { use: video.frames.contact-sheet, in: $edit, with: {"columns":3,"rows":3,"tile_width":240} }
+  check: { use: video.analyze.social-ready, in: $edit, with: {"on_fail":"report"} }

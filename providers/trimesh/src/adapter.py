@@ -1,11 +1,18 @@
-"""trimesh provider: speaks provider-protocol@1 for 3D mesh inspection, measurement, repair, and transform."""
+"""trimesh provider: speaks provider-protocol@1 for 3D mesh inspection, measurement, repair, transform, and decimation."""
 import json
 import math
 import os
 import sys
 
+import fast_simplification
+import manifold3d
 import numpy as np
 import trimesh
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import loose_parts  # noqa: E402
+import relief  # noqa: E402
+import slices  # noqa: E402
 
 PROVIDER = "trimesh"
 
@@ -55,7 +62,11 @@ def _paint_as_texture(mesh):
 
 
 def _load_mesh(path):
-    scene = trimesh.load_scene(path)
+    return _flatten_scene(trimesh.load_scene(path))
+
+
+def _flatten_scene(scene):
+    """Bake node transforms into the vertices and keep the colours of each part."""
     parts = [part for part in scene.geometry.values() if isinstance(part, trimesh.Trimesh) and len(part.faces)]
     for part in parts:
         if part.visual.kind == "face":
@@ -83,12 +94,66 @@ def _welded(mesh):
     return shape
 
 
-def _export_mesh(mesh, out_dir, fmt):
+def _corner_colors(mesh):
+    """The colour each corner gets from its material, or None when the material has none."""
+    material, count = mesh.visual.material, len(mesh.vertices)
+    if isinstance(material, trimesh.visual.material.PBRMaterial):
+        picture, tint = material.baseColorTexture, material.baseColorFactor
+    else:
+        picture, tint = getattr(material, "image", None), None
+        plain = getattr(material, "diffuse", None)
+        # The library fills in its own grey when a file names no colour.
+        explicit = "kd" in getattr(material, "kwargs", {})
+        if plain is not None and (explicit or list(plain) != list(trimesh.visual.material.SimpleMaterial().diffuse)):
+            tint = plain
+    colors = trimesh.visual.color.uv_to_color(mesh.visual.uv, picture)
+    if tint is None:
+        return colors
+    if colors is None:
+        return np.tile(np.asarray(tint, dtype=np.uint8), (count, 1))
+    return np.rint(colors * (np.asarray(tint) / 255)).astype(np.uint8)     # a material can tint its picture
+
+
+def _color_corners_by_material(mesh):
+    """Swap a material for the colour it gives each corner."""
+    colors = _corner_colors(mesh)
+    mesh.visual = trimesh.visual.ColorVisuals(mesh, vertex_colors=colors)
+
+
+def _write_obj(model, parts, out):
+    """Save an OBJ that shows its colours by itself.
+
+    Its materials and pictures would be files of their own, which do not travel with the result, so each corner
+    carries its colour. Texture coordinates stay, for people who still have the picture.
+    """
+    corners = []
+    for part in parts:
+        colors = _corner_colors(part) if part.visual.kind == "texture" else None
+        corners += [""] * len(part.vertices) if colors is None else [
+            " {:.6f} {:.6f} {:.6f}".format(*color) for color in (colors[:, :3] / 255).tolist()]
+    corners = iter(corners)
+    with open(out, "w", encoding="utf-8", newline="\n") as f:
+        for line in trimesh.exchange.obj.export_obj(model).splitlines():
+            if line.startswith("v "):
+                line += next(corners)
+            elif line.startswith(("mtllib ", "usemtl ")):
+                continue
+            f.write(line + "\n")
+
+
+def _export_mesh(mesh, out_dir, fmt, *, stable_plate=False):
     out = os.path.join(out_dir, f"mesh.{fmt}")
     options = {"embed_buffers": True} if fmt == "gltf" else {}
     if fmt == "ply" and mesh.visual.kind == "texture":      # PLY holds no picture: give each corner its colour
-        mesh.visual = mesh.visual.to_color()
-    mesh.export(out, file_type=fmt, **options)
+        _color_corners_by_material(mesh)
+    if fmt == "obj":
+        if mesh.visual.kind == "texture" and not _has_picture(mesh):
+            _color_corners_by_material(mesh)
+        _write_obj(mesh, [mesh], out)
+    elif fmt == "3mf" and stable_plate:
+        relief.write_3mf(mesh, out)
+    else:
+        mesh.export(out, file_type=fmt, **options)
     return {"mesh": {"path": out, "format": fmt,
                      "props": {"vertices": int(len(mesh.vertices)), "faces": int(len(mesh.faces)),
                                "watertight": bool(_welded(mesh).is_watertight), "format": fmt,
@@ -159,6 +224,9 @@ def mesh_repair(inp, s, out_dir):
     # Each body needs its own outward check, or an inside-out part stays that way.
     trimesh.repair.fix_normals(shape, multibody=True)
     kept, added = shape.faces[:len(before)], shape.faces[len(before):]
+    if len(added):
+        # Notes that a file has for each face, such as the two spare bytes in an STL, do not cover the new ones.
+        mesh.face_attributes.clear()
     order = (kept[:, :, None] == before[:, None, :]).argmax(axis=2)      # a flipped face lists its corners in reverse
     mesh.faces = np.vstack((np.take_along_axis(np.asarray(mesh.faces), order, axis=1), seamed[added]))
     return _export_mesh(mesh, out_dir, fmt)
@@ -183,18 +251,279 @@ def mesh_transform(inp, s, out_dir):
     return _export_mesh(mesh, out_dir, fmt)
 
 
+def _has_picture(mesh):
+    """True when the look depends on an image, which needs texture coordinates to stay in place."""
+    if mesh.visual.kind != "texture":
+        return False
+    material = mesh.visual.material
+    names = ("image", "baseColorTexture", "normalTexture", "emissiveTexture",
+             "occlusionTexture", "metallicRoughnessTexture")
+    return any(getattr(material, name, None) is not None for name in names)
+
+
+def _transfer_face_colors(centroids, face_colors, result):
+    """Give each new vertex the colour of the closest original face.
+
+    Takes centroid and colour arrays directly so we never touch the original
+    mesh's visual properties (which would trigger trimesh's lazy face->vertex
+    conversion and require SciPy).
+    """
+    verts = result.vertices
+    n = len(verts)
+    out = np.empty((n, 4), dtype=np.uint8)
+    chunk = max(1, 5_000_000 // max(len(centroids), 1))
+    for i in range(0, n, chunk):
+        block = verts[i:i + chunk]
+        d2 = ((block[:, None, :] - centroids[None, :, :]) ** 2).sum(-1)
+        out[i:i + chunk] = face_colors[d2.argmin(axis=1)]
+    result.visual = trimesh.visual.ColorVisuals(result, vertex_colors=out)
+    return result
+
+
+def _real_picture(mesh, inp):
+    """True when the mesh has an image texture that came from the file itself.
+
+    When several plain-coloured parts are joined into one mesh, trimesh may
+    synthesise a picture. That picture is safe to turn back into vertex colours.
+    A picture that was already in the file is not - it encodes real UV data.
+    """
+    if not _has_picture(mesh):
+        return False
+    scene = trimesh.load_scene(inp)
+    parts = [p for p in scene.geometry.values() if isinstance(p, trimesh.Trimesh)]
+    return any(_has_picture(part) for part in parts)
+
+
+def _scene_parts(scene):
+    """Return (node_name, geom_name, mesh, transform) for every mesh part."""
+    parts = []
+    for node_name in scene.graph.nodes_geometry:
+        transform, geom_name = scene.graph.get(node_name)
+        geom = scene.geometry.get(geom_name)
+        if isinstance(geom, trimesh.Trimesh) and len(geom.faces):
+            parts.append((node_name, geom_name, geom, transform))
+    return parts
+
+
+def _export_scene(scene, out_dir, fmt):
+    if fmt in ("ply", "stl"):
+        return _export_mesh(_flatten_scene(scene), out_dir, fmt)
+    out = os.path.join(out_dir, f"mesh.{fmt}")
+    options = {"embed_buffers": True} if fmt == "gltf" else {}
+    if fmt == "obj":
+        for part in scene.geometry.values():
+            if isinstance(part, trimesh.Trimesh) and part.visual.kind == "texture" and not _has_picture(part):
+                _color_corners_by_material(part)
+        _write_obj(scene, scene.dump(), out)
+    else:
+        scene.export(out, file_type=fmt, **options)
+    parts = [g for g in scene.geometry.values() if isinstance(g, trimesh.Trimesh)]
+    total_v = sum(len(p.vertices) for p in parts)
+    total_f = sum(len(p.faces) for p in parts)
+    watertight = all(_welded(p).is_watertight for p in parts) if parts else False
+    return {"mesh": {"path": out, "format": fmt, "props": {
+        "vertices": int(total_v), "faces": int(total_f),
+        "watertight": bool(watertight), "format": fmt,
+        "bytes": os.path.getsize(out),
+    }}}
+
+
+def _decimate_part(part, target, keep_borders):
+    """Decimate a single Trimesh, preserving its visual (PBR or colours)."""
+    if target >= len(part.faces):
+        return part.copy()
+
+    if _has_picture(part):
+        raise ValueError(
+            "this mesh has an image texture, which decimation would lose. "
+            "Use an untextured or vertex-coloured mesh")
+
+    # Snapshot face colours as numpy arrays instead of using part.copy().
+    # part.copy() triggers trimesh's visual.copy() which lazily calls
+    # vertex_colors, and the face->vertex conversion pulls in SciPy. Taking the
+    # arrays directly avoids that path.
+    orig_centroids = None
+    orig_face_colors = None
+    if part.visual.kind == "face":
+        orig_centroids = part.triangles_center.copy()
+        orig_face_colors = part.visual.face_colors.copy()
+        part = trimesh.Trimesh(
+            vertices=part.vertices.copy(),
+            faces=part.faces.copy(),
+            process=False)
+
+    shape = _welded(part)
+    points, faces, collapses = fast_simplification.simplify(
+        shape.vertices, shape.faces, target_count=target,
+        return_collapses=True, preserve_border=keep_borders)
+    points, faces, moved_to = fast_simplification.replay_simplification(
+        shape.vertices, shape.faces, collapses)
+    if len(faces) == 0:
+        raise ValueError("nothing would be left of this mesh: ask for more faces")
+
+    result = trimesh.Trimesh(vertices=points, faces=faces, process=False)
+
+    if orig_centroids is not None:
+        _transfer_face_colors(orig_centroids, orig_face_colors, result)
+    elif part.visual.kind == "vertex":
+        old = part.visual.vertex_colors[part.faces.ravel()]
+        new = moved_to[shape.faces.ravel()]
+        colors = np.zeros((len(points), 4))
+        np.add.at(colors, new, old)
+        colors /= np.maximum(np.bincount(new, minlength=len(points)), 1)[:, None]
+        result.visual = trimesh.visual.ColorVisuals(
+            result, vertex_colors=np.rint(colors).astype(np.uint8))
+    elif part.visual.kind == "texture":
+        result.visual = trimesh.visual.TextureVisuals(
+            material=part.visual.material)
+    return result
+
+
+def mesh_decimate(inp, s, out_dir):
+    fmt = s.get("format", "glb")
+    keep = s.get("keep")
+    if keep is not None and not (0 < float(keep) <= 1):
+        raise ValueError("keep must be between 0 and 1")
+
+    scene = trimesh.load_scene(inp)
+    parts = _scene_parts(scene)
+    if not parts:
+        raise ValueError("3D scene contains no mesh geometry")
+
+    total_faces = sum(len(p[2].faces) for p in parts)
+    wanted = int(s.get("faces", 0)) or round(
+        total_faces * float(keep if keep is not None else 0.5))
+    wanted = max(wanted, 4 * len(parts))
+
+    if wanted >= total_faces:
+        return _export_scene(scene, out_dir, fmt)
+
+    for _, _, part, _ in parts:
+        if _has_picture(part) and _real_picture(part, inp):
+            raise ValueError(
+                "this mesh has an image texture, which decimation would lose. "
+                "Use an untextured or vertex-coloured mesh")
+
+    keep_borders = bool(s.get("keep_borders", True))
+    new_scene = trimesh.Scene()
+
+    for node_name, geom_name, part, transform in parts:
+        share = len(part.faces) / total_faces
+        part_target = max(4, round(wanted * share))
+        decimated = _decimate_part(part, part_target, keep_borders)
+        new_scene.add_geometry(
+            decimated, node_name=node_name, geom_name=node_name,
+            transform=transform)
+
+    return _export_scene(new_scene, out_dir, fmt)
+
+
 def format_convert(inp, s, out_dir):
     fmt = str(s.get("format", "glb")).lower()
     mesh = _load_mesh(inp)
     return _export_mesh(mesh, out_dir, fmt)
 
 
+def format_slices(inp, s, out_dir):
+    mesh = _welded(_load_mesh(inp))
+    if not mesh.is_watertight:
+        raise ValueError("the model has gaps, so its layers would have open outlines. Run 3d.mesh.repair on it first")
+    up = str(s.get("up", "auto"))
+    if up == "auto":        # printing formats stand on z, animation formats on y
+        up = "z" if os.path.splitext(inp)[1].lower() in (".stl", ".3mf", ".ply") else "y"
+    out = os.path.join(out_dir, "layers.svg")
+    props = slices.write(mesh, "xyz".index(up), s, out)
+    return {"vector": {"path": out, "format": "svg", "props": props}}
+
+
+def _offset(value):
+    try:
+        place = [float(part) for part in str(value).split(",")]
+    except ValueError:
+        place = []
+    if len(place) != 3 or not all(map(math.isfinite, place)):
+        raise ValueError(f"move must be three numbers x,y,z such as 0,0,10, not {value!r}")
+    return place
+
+
+def _solid(path, name, filename, scale=1.0, move=(0.0, 0.0, 0.0)):
+    """The model as a closed solid whose corners carry their colour, so that cut edges are coloured too."""
+    mesh = _load_mesh(path)
+    painted = mesh.visual.kind is not None
+    if mesh.visual.kind == "texture":
+        mesh.visual = mesh.visual.to_color()
+    shape = _welded(mesh)
+    if not (shape.is_watertight and shape.is_winding_consistent):
+        raise ValueError(f"{filename}: the {name} model is not a closed solid, so it has no inside to join or cut. "
+                         "Run 3d.mesh.repair on it first")
+    faces = np.asarray(mesh.faces)
+    if shape.volume < 0:        # written inside out
+        faces = faces[:, ::-1]
+    corners = np.hstack([np.asarray(mesh.vertices, float) * scale + move, mesh.visual.vertex_colors / 255.0])
+    data = manifold3d.Mesh64(vert_properties=np.ascontiguousarray(corners, np.float64),
+                             tri_verts=np.ascontiguousarray(faces, np.uint64))
+    data.merge()                # a texture or shading seam repeats corners; it is not a gap
+    solid = manifold3d.Manifold(data)
+    if solid.status() != manifold3d.Error.NoError or solid.is_empty():
+        raise ValueError(f"{filename}: the {name} model is not a clean solid. Run 3d.mesh.repair on it first")
+    return solid, painted
+
+
+def mesh_boolean(inp, s, out_dir, tool):
+    names = s.get("_input_names") or [os.path.basename(inp), os.path.basename(tool)]
+    first, first_has_color = _solid(inp, "first", names[0])
+    second, second_has_color = _solid(tool, "second", names[1], float(s.get("scale", 1)),
+                                     _offset(s.get("move", "0,0,0")))
+    operation = str(s.get("operation", "join"))
+    solid = {"join": first.__add__, "cut": first.__sub__, "overlap": first.__xor__}[operation](second)
+    if solid.is_empty():
+        raise ValueError("the second model covers the whole first model, so nothing is left. Make it smaller or move it"
+                         if operation == "cut" else
+                         "the two models do not overlap. Move the second one with 'move', and check that both use the "
+                         "same units")
+    if operation == "join" and sum(part.volume() > 0 for part in solid.decompose()) > 1:
+        raise ValueError("the result has separate parts. Move the second model so it joins the first")
+    data = solid.to_mesh64()
+    corners = np.asarray(data.vert_properties)
+    result = trimesh.Trimesh(corners[:, :3], np.asarray(data.tri_verts, np.int64), process=False)
+    if first_has_color or second_has_color:
+        result.visual.vertex_colors = np.rint(np.clip(corners[:, 3:7], 0, 1) * 255).astype(np.uint8)
+    else:
+        # Manifold duplicates corners at operand boundaries for per-vertex properties.
+        # Plain meshes have no colour seam to preserve. Share the indices before writing.
+        result.merge_vertices()
+    made = _export_mesh(result, out_dir, str(s.get("format", "glb")))
+    made["mesh"]["props"]["volume"] = round(float(solid.volume()), 6)
+    # Say so when the second model had no effect: a cut that misses returns the first model as it was.
+    made["mesh"]["props"]["models_touch"] = not (first ^ second).is_empty()
+    return made
+
+
+def image_convert_relief(inp, s, out_dir):
+    mesh, props = relief.build(inp, s)
+    made = _export_mesh(mesh, out_dir, str(s.get("format", "stl")), stable_plate=True)
+    made["mesh"]["props"].update(props)
+    return made
+
+
+def mesh_split_parts(inp, s, out_dir):
+    mesh = _load_mesh(inp)
+    out = os.path.join(out_dir, "parts.zip")
+    props = loose_parts.write(mesh, _welded(mesh), s, out, _export_mesh)
+    return {"archive": {"path": out, "format": "zip", "props": props}}
+
+
 HANDLERS = {
     "3d.analyze.inspect": analyze_inspect,
     "3d.analyze.measure": analyze_measure,
     "3d.format.convert": format_convert,
+    "3d.format.slices": format_slices,
+    "3d.mesh.boolean": mesh_boolean,
+    "3d.mesh.decimate": mesh_decimate,
     "3d.mesh.repair": mesh_repair,
+    "3d.mesh.split-parts": mesh_split_parts,
     "3d.mesh.transform": mesh_transform,
+    "image.convert.relief": image_convert_relief,
 }
 
 
@@ -202,8 +531,10 @@ def invoke(params):
     cap = params["capability"].split("@")[0]
     if cap not in HANDLERS:
         raise LookupError(cap)
-    return {"outputs": HANDLERS[cap](params["inputs"]["mesh"]["path"],
-                                     params.get("settings") or {}, params["output_dir"])}
+    primary = "image" if cap == "image.convert.relief" else "mesh"
+    others = {name: item["path"] for name, item in params["inputs"].items() if name != primary}
+    return {"outputs": HANDLERS[cap](params["inputs"][primary]["path"],
+                                     params.get("settings") or {}, params["output_dir"], **others)}
 
 
 def describe(_params):

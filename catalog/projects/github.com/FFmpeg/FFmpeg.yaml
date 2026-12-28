@@ -49,7 +49,9 @@ selected_for:
 - audio.restore.dehum
 - audio.restore.denoise
 - audio.synthesize.tone
+- image.effects.camera-move
 - video.analyze.compare-quality
+- video.analyze.edit-blueprint
 - video.audio.extract
 - video.audio.mix-in
 - video.audio.mute
@@ -59,6 +61,7 @@ selected_for:
 - video.composite.overlay
 - video.composite.stack
 - video.composite.text-overlay
+- video.effects.camera-move
 - video.effects.fade
 - video.encode.change-frame-rate
 - video.encode.compress
@@ -69,11 +72,16 @@ selected_for:
 - video.frames.contact-sheet
 - video.frames.extract
 - video.frames.thumbnail
+- video.frames.to-sprite-sheet
 - video.stabilize.deshake
 - video.subtitle.add-track
 - video.subtitle.burn-in
 - video.subtitle.convert
+- video.subtitle.sync
+- video.timeline.apply-edit-blueprint
 - video.timeline.change-speed
+- video.timeline.loop
+- video.timeline.speed-ramp
 - video.timeline.concat
 - video.timeline.cut-out
 - video.timeline.split
@@ -84,7 +92,6 @@ selected_for:
 - video.transform.scale
 - video.transition.crossfade
 could_add:
-- video.frames.to-sprite-sheet
 - video.subtitle.generate
 notes: '3d-animation: Already chosen elsewhere; untile/tile filters split and build grid sprite sheets
   | audio: Cross-domain anchor; one binary covers format, edit, mix, master, classic restore, effects,

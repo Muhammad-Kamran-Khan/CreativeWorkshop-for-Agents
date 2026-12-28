@@ -264,6 +264,44 @@ class CaesiumTests(unittest.TestCase):
         noted = self.save("noted.png", chunk(b"tEXt", b"Comment\0home address").join(parts))
         self.assertNotIn(b"home address", self.compress(noted, "image.compress.lossy@1", {}))
 
+    def test_animated_optimize_respects_max_size_kb_budget(self):
+        # Generous budget should return the lossless result directly.
+        out_dir = tempfile.mkdtemp(dir=self.tmp)
+        res = self.call({"method": "invoke", "params": {
+            "capability": "image.animated.optimize@1",
+            "settings": {"quality": 80, "lossless": False, "max_size_kb": 500},
+            "inputs": {"image": {"path": GIF, "format": "gif"}},
+            "output_dir": out_dir,
+        }})[0]["result"]["outputs"]["image"]
+        self.assertTrue(os.path.isfile(res["path"]))
+        self.assertLessEqual(res["props"]["bytes_after"], 500 * 1024)
+        self.assertTrue(res["props"]["lossless"])
+
+        # Verify binary-search path and error reporting on an unreachable budget.
+        orig_run = adapter._run_compress
+        sizes = {"--lossless": 50000, "99": 45000, "75": 25000, "50": 15000, "25": 8000, "12": 4000}
+
+        def fake_run(inp, args, d, max_size=0):
+            key = "--lossless" if "--lossless" in args else args[-1]
+            q = 100 if key == "--lossless" else int(key)
+            sz = sizes.get(key, max(2000, q * 450))
+            p = os.path.join(d, "compressed.gif")
+            with open(p, "wb") as f:
+                f.write(b"GIF89a" + b"\0" * (sz - 6))
+            return {"image": {"path": p, "format": "gif", "props": {"format": "gif", "bytes_before": 60000, "bytes_after": sz, "saved_percent": 0.0}}}
+
+        adapter._run_compress = fake_run
+        try:
+            chosen = adapter.animated_optimize(GIF, {"max_size_kb": 10}, tempfile.mkdtemp(dir=self.tmp))["image"]
+            self.assertLessEqual(chosen["props"]["bytes_after"], 10 * 1024)
+            self.assertFalse(chosen["props"]["lossless"])
+            self.assertGreaterEqual(chosen["props"]["selected_quality"], 20)
+            self.assertLessEqual(chosen["props"]["selected_quality"], 25)
+            with self.assertRaisesRegex(ValueError, "1 KB"):
+                adapter.animated_optimize(GIF, {"max_size_kb": 1}, tempfile.mkdtemp(dir=self.tmp))
+        finally:
+            adapter._run_compress = orig_run
+
 
 if __name__ == "__main__":
     unittest.main()

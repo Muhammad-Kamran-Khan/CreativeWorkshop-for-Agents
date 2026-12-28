@@ -1,0 +1,30 @@
+capability: 3d.mesh.boolean
+version: 1.0.0
+summary: Join two solid 3D models into one, cut one out of the other, or keep only the part they share.
+inputs:
+  mesh: { type: Mesh, primary: true, description: "the model to work on; it must be a closed solid" }
+  tool: { type: Mesh, description: "the second closed solid, in the same units and position as in your 3D app" }
+outputs:
+  mesh: { type: Mesh, primary: true, description: "one closed solid, ready to print or to edit further" }
+settings:
+  operation:
+    type: string
+    enum: [join, cut, overlap]
+    default: join
+    description: "join makes one solid without inner walls; cut removes the second model from the first, such as a hole, a slot or engraved text; overlap keeps only what lies inside both"
+  move:
+    type: string
+    default: "0,0,0"
+    description: "shift the second model by x,y,z before combining, in the units of the models"
+  scale:
+    type: number
+    minimum: 0.001
+    maximum: 1000
+    default: 1
+    description: "size of the second model before it is moved; 1.02 makes a hole that a printed part fits into"
+  format:
+    type: string
+    enum: [glb, obj, stl, ply, 3mf]
+    default: glb
+    description: "output 3D mesh format"
+deterministic: true

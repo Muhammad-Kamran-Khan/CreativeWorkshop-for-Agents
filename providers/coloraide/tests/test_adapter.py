@@ -395,6 +395,18 @@ class Adapter(unittest.TestCase):
                                         path, "palette", "palette"))
         self.assertEqual([c["hex"] for c in payload["colors"]], ["#ff6600", "#0066ff"])
 
+    def test_palettes_saved_by_windows_programs(self):
+        gimp = "GIMP Palette\nName: Marque\n255 102   0\tOrang\u00e9\n"
+        for encoding in ("utf-16", "cp1252"):
+            for name, text in (("brand.gpl", gimp), ("brand.json", '{"colors": [{"hex": "#ff6600", "name": "Orang\u00e9"}]}')):
+                with self.subTest(encoding=encoding, name=name):
+                    path = os.path.join(self.dir, name)
+                    with open(path, "w", encoding=encoding) as f:
+                        f.write(text)
+                    tokens = self.read(self.output("color.palette.export-tokens@1", {"prefix": "color"}, path, "palette", "tokens"))
+                    self.assertEqual(tokens["color-1"]["$description"], "Orang\u00e9")
+                    self.assertEqual(tokens["color-1"]["$value"]["hex"], "#ff6600")
+
     def test_contrast_needs_a_solid_background(self):
         for background in ("transparent", "#ffffff80"):
             error = self.invoke("color.accessibility.contrast@1", {},
@@ -414,6 +426,61 @@ class Adapter(unittest.TestCase):
                 ref = self.output("color.convert.values@1", {"space": "srgb", "mapping": "clip"},
                                   self.write("color.json", {"color": text}), "color", "converted")
                 self.assertEqual(self.read(ref)["hex"], "#ff6600")
+
+    def readable(self, colors, **settings):
+        path = self.write("brand.json", {"colors": colors})
+        settings = {"background": "#ffffff", "level": "text", **settings}
+        reply = self.invoke("color.accessibility.fix-contrast@1", settings, path, "palette")
+        if "error" in reply:
+            return reply["error"]["message"], None
+        files = reply["result"]["outputs"]
+        with open(files["palette"]["path"], encoding="utf-8") as p, open(files["report"]["path"], encoding="utf-8") as r:
+            return json.load(p)["colors"], json.load(r)
+
+    def test_fix_contrast_makes_every_colour_readable_and_keeps_its_hue(self):
+        brand = ["#ff6600", "#ffd400", "#2ec4b6", "#8a2be2", "#e0e0e0"]
+        for background, level, wanted in (("#ffffff", "text", 4.5), ("#ffffff", "large-text", 3), ("#101820", "strict", 7),
+                                          ("#5a5a5a", "text", 4.5)):
+            with self.subTest(background=background, level=level):
+                fixed, report = self.readable(brand, background=background, level=level)
+                back = adapter.Color(background)
+                self.assertEqual((len(fixed), report["wanted_ratio"]), (5, wanted))
+                for old, new, row in zip(brand, fixed, report["colors"]):
+                    new, old = adapter.Color(new["hex"]), adapter.Color(old)
+                    self.assertGreaterEqual(new.contrast(back), wanted)
+                    self.assertEqual(row["changed"], old.contrast(back) < wanted)
+                    if not row["changed"]:
+                        self.assertEqual(new.to_string(hex=True), old.to_string(hex=True))
+                    elif min(new.convert("oklch")["chroma"], old.convert("oklch")["chroma"]) > 0.04:
+                        turn = abs(new.convert("oklch")["hue"] - old.convert("oklch")["hue"])
+                        self.assertLess(min(turn, 360 - turn), 6)
+
+    def test_fix_contrast_changes_no_more_than_needed(self):
+        fixed, report = self.readable(["#ff6600"])
+        ratio = adapter.Color(fixed[0]["hex"]).contrast(adapter.Color("white"))
+        self.assertTrue(4.5 <= ratio < 4.6, ratio)
+        self.assertLess(report["colors"][0]["ratio_before"], 3)
+        # On a middle gray both ways lead somewhere: a light colour gets lighter instead of black.
+        fixed, _ = self.readable(["#f0c8a0"], background="#6a6a6a")
+        self.assertGreater(adapter.Color(fixed[0]["hex"]).luminance(), 0.6)
+
+    def test_fix_contrast_keeps_names_and_refuses_what_cannot_work(self):
+        fixed, report = self.readable([{"hex": "#ffd400", "name": "Sun", "share": 0.4}, {"hex": "#111111", "name": "Ink"}])
+        self.assertEqual([(color["name"], color.get("share")) for color in fixed], [("Sun", 0.4), ("Ink", None)])
+        self.assertEqual([row["name"] for row in report["colors"]], ["Sun", "Ink"])
+        self.assertEqual(report["changed"], 1)
+        self.assertIn("at most", self.readable(["#ff6600"], background="#808080", level="strict")[0])
+        self.assertIn("see-through", self.readable(["#ff6600"], background="#ffffff80")[0])
+
+    def test_fix_contrast_judges_a_see_through_colour_as_it_looks(self):
+        fixed, report = self.readable(["#00000040", "#000000e0"])
+        self.assertEqual(report["colors"][0]["before"], "#bfbfbf")
+        self.assertNotIn("alpha", fixed[0])
+        self.assertEqual((fixed[1]["hex"], report["colors"][1]["changed"]), ("#000000", False))
+        self.assertAlmostEqual(fixed[1]["alpha"], 224 / 255, places=6)
+        kept = report["colors"][1]
+        self.assertEqual(kept["before"], kept["after"])
+        self.assertEqual(kept["ratio_before"], kept["ratio_after"])
 
 
 class Patterns(unittest.TestCase):

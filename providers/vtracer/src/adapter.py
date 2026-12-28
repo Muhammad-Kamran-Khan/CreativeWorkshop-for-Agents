@@ -9,16 +9,25 @@ import sys
 from importlib.metadata import version
 
 import vtracer
-from PIL import ExifTags, Image, ImageOps
+from PIL import ExifTags, Image, ImageChops, ImageFilter, ImageOps, ImageStat
 
 CURVES = {"smooth": "spline", "polygon": "polygon", "pixel": "pixel"}
+LEVELS = 10
+NEARLY_SOLID = 247
 
 
-def _upright(path, folder):
-    """vtracer ignores the EXIF orientation tag phones write, so hand it a turned copy of a tagged photo."""
+EXTENSIONS = {"PNG": (".png",), "JPEG": (".jpg", ".jpeg"), "WEBP": (".webp",), "BMP": (".bmp",), "GIF": (".gif",), "TIFF": (".tif", ".tiff")}
+
+
+def _readable(path, folder):
+    """The picture as vtracer can read it.
+
+    It ignores the EXIF orientation tag phones write, and goes by the extension, which is often wrong on pictures from the web.
+    """
     try:
         with Image.open(path) as im:
-            if im.getexif().get(ExifTags.Base.Orientation, 1) == 1:
+            named_right = path.lower().endswith(EXTENSIONS.get(im.format, ()))
+            if named_right and im.getexif().get(ExifTags.Base.Orientation, 1) == 1:
                 return path
             turned = ImageOps.exif_transpose(im)
     except (OSError, Image.DecompressionBombError):     # leave unreadable and huge files to vtracer
@@ -59,10 +68,90 @@ def _trace_black_and_white(source, target, config, folder):
     vtracer.convert_file(flat, target, config)
 
 
+def _layers(cutout):
+    """How see-through each area is: pairs of a mask and its opacity. Empty when only edges are see-through.
+
+    vtracer draws everything solid. Edges stay sharp, so they join the most similar area next to them.
+    """
+    alpha = cutout.getchannel("A").point(lambda a: 255 if a >= NEARLY_SOLID else a)
+    partial = alpha.point(lambda a: 255 if 0 < a < 255 else 0)
+    inside = partial.filter(ImageFilter.MinFilter(3))       # an edge is too thin for this
+    counts = alpha.histogram(inside)
+    thin = None
+    if not any(counts):
+        if not partial.getbbox():
+            return []
+        # A one- or two-pixel stroke has no interior. Keep its opacity
+        # unless all translucent pixels belong to the edge of solid ink.
+        solid = alpha.point(lambda a: 255 if a == 255 else 0)
+        # Lanczos resampling can leave a faint halo four pixels wide.
+        thin = ImageChops.subtract(partial, solid.filter(ImageFilter.MaxFilter(9)))
+        counts = alpha.histogram(thin)
+        if not any(counts):
+            return []
+    # A fade becomes steps. An even area keeps its value.
+    step, even = 256 / LEVELS, {a for a, count in enumerate(counts) if count > sum(counts) / 10}
+
+    def group(a):
+        return a if a in even or a in (0, 255) else round((a // step + 0.5) * step)
+
+    grouped = alpha if len(counts) - counts.count(0) <= LEVELS else alpha.filter(ImageFilter.MedianFilter(3)).point(group)
+    sure = ImageChops.lighter(inside, partial.point(lambda p: 255 - p))
+    owners = Image.new("L", alpha.size, 0)
+    owners.paste(grouped, mask=sure)
+    # Thin lines and small text have no inside and no broad area next to them: they are as strong as their strongest part.
+    if thin is None:
+        alone = owners.filter(ImageFilter.MinFilter(3)).filter(ImageFilter.MaxFilter(7)).point(lambda a: 0 if a else 255)
+        thin = ImageChops.multiply(partial, alone)
+    owners.paste(alpha.filter(ImageFilter.MaxFilter(3)).point(group), mask=thin)
+    sure = ImageChops.lighter(sure, thin)
+    levels = [a for a, count in enumerate(owners.histogram(sure)) if count]
+    for _ in range(2):      # an edge is up to two pixels wide on each side
+        best, chosen = Image.new("L", alpha.size, 255), owners.copy()
+        reached = sure
+        for level in levels:
+            here = ImageChops.multiply(owners.point(lambda a, level=level: 255 if a == level else 0), sure)
+            near = here.filter(ImageFilter.MaxFilter(3))
+            away = alpha.point(lambda a, level=level: min(254, abs(a - level)))
+            closer = ImageChops.multiply(near, ImageChops.subtract(best, away).point(lambda d: 255 if d else 0))
+            best.paste(away, mask=closer)
+            chosen.paste(level, mask=closer)
+            reached = ImageChops.lighter(reached, near)
+        chosen.paste(owners, mask=sure)
+        owners, sure = chosen, reached
+    counts = owners.histogram()
+    return [(owners.point(lambda a, level=level: 255 if a == level else 0), level / 255) for level in levels if level and counts[level]]
+
+
+def _trace_layers(cutout, layers, target, config, folder):
+    """Trace each area with its opacity.
+
+    A layer also covers the less see-through areas, in their own colours. Together the layers there add up to
+    the right opacity, and no line shows between two areas.
+    """
+    part, groups, below = os.path.join(folder, "layer.png"), [], 0
+    solid = next((mask for mask, opacity in layers if opacity == 1), None)
+    for i, (own, opacity) in enumerate(layers):
+        picture, mask = cutout.convert("RGB"), own
+        for other, _ in layers[i + 1:]:
+            mask = ImageChops.lighter(mask, other)
+        if solid and opacity < 1:       # it covers this layer, so it needs no detail here
+            picture.paste(tuple(round(value) for value in ImageStat.Stat(picture, own).mean), mask=solid)
+        picture.putalpha(mask)
+        picture.save(part, compress_level=1)
+        vtracer.convert_file(part, target, config)
+        with open(target, encoding="utf-8") as f:
+            start, shapes = re.search(r"(.*?<svg[^>]*>)(.*)</svg>", f.read(), re.S).groups()
+        groups.append(shapes if opacity == 1 else f'<g opacity="{1 - (1 - opacity) / (1 - below):.3g}">{shapes}</g>\n')
+        below = opacity
+    with open(target, "w", encoding="utf-8") as f:
+        f.write(start + "".join(groups) + "</svg>\n")
+
+
 def trace(params):
     s = params.get("settings", {})
     folder = params["output_dir"]
-    source = _upright(params["inputs"]["image"]["path"], folder)
+    source = _readable(params["inputs"]["image"]["path"], folder)
     target = os.path.join(folder, "vector.svg")
     config = vtracer.Config(
         clustering="binary" if s["palette"] == "black-and-white" else "color-cluster",
@@ -73,7 +162,15 @@ def trace(params):
     if s["palette"] == "black-and-white":
         _trace_black_and_white(source, target, config, folder)
     else:
-        vtracer.convert_file(source, target, config)
+        cutout = _cutout(source)
+        layers = _layers(cutout) if cutout else []
+        if cutout and not cutout.getbbox():     # vtracer crashes when there is nothing to see
+            with open(target, "w", encoding="utf-8") as f:
+                f.write('<svg version="1.1" xmlns="http://www.w3.org/2000/svg" width="%d" height="%d"></svg>\n' % cutout.size)
+        elif layers:
+            _trace_layers(cutout, layers, target, config, folder)
+        else:
+            vtracer.convert_file(source, target, config)
     with open(target, encoding="utf-8") as f:
         svg = f.read()
     size = re.search(r'width="(\d+)" height="(\d+)"', svg)

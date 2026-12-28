@@ -15,8 +15,8 @@ activity:
   last_push: '2026-10-26'
   latest_release: 4.1.0 (PyPI, 2026-07-11)
   archived: false
-status: triaged
-could_add:
+status: integrated
+selected_for:
 - audio.separate.stems
 - audio.separate.vocals
 notes: 'audio: Same models are reached through audio-separator, which also runs Roformer and de-reverb

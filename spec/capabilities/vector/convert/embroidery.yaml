@@ -1,0 +1,18 @@
+capability: vector.convert.embroidery
+version: 1.0.0
+title: Turn a logo into an embroidery file
+summary: Turn an SVG logo or lettering into stitches for an embroidery machine, with DST, PES, JEF, EXP and VP3 files, a stitch preview and a thread list.
+inputs:
+  vector: { type: Vector, primary: true }
+outputs:
+  archive: { type: Archive, primary: true, description: "ZIP with the machine files, preview.svg and threads.csv, which lists the colours in sewing order" }
+settings:
+  width:      { type: number, minimum: 0, maximum: 1000, default: 0, description: "width of the design in millimetres; 0 keeps the size written in the SVG. A shirt chest logo is often 80 to 100, a cap 50 to 60 high" }
+  format:     { type: string, enum: [all, dst, pes, jef, exp, vp3], default: all, description: "file for the machine: dst for most commercial machines, pes for Brother, jef for Janome, exp for Bernina and Melco, vp3 for Husqvarna Viking and Pfaff" }
+  background: { type: string, enum: [skip, sew], default: skip, description: "skip leaves out a plain shape that covers the whole page, so that the fabric shows there" }
+  max_colors: { type: integer, minimum: 1, maximum: 60, default: 12, description: "most thread colours to use; the closest colours are joined" }
+  density:    { type: number, minimum: 0.25, maximum: 1.5, default: 0.4, description: "millimetres between two rows of thread; smaller is fuller and stiffer" }
+  angle:      { type: number, minimum: -180, maximum: 180, default: 45, description: "direction of the rows in wide areas, in degrees; slim shapes are always sewn across" }
+  pull:       { type: number, minimum: 0, maximum: 1, default: 0.2, description: "how far every edge is sewn outwards, in millimetres, because thread pulls the fabric together; use more on stretchy or thick fabric" }
+  underlay:   { type: boolean, default: true, description: "first sew loose stitches that hold the fabric still" }
+deterministic: true

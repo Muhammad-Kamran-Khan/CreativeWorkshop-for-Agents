@@ -1,0 +1,14 @@
+recipe: document.review.pdf-content-kit
+version: 1.0.0
+summary: "Extract the selectable text, structured tables and attachments from a PDF, with a first-page preview for manual review."
+inputs: { pdf: Document }
+outputs:
+  text: { type: Text, from: $text }
+  tables: { type: Data, from: $tables }
+  attachments: { type: Archive, from: $attachments }
+  first-page: { type: Image, from: $page }
+steps:
+  text: { use: document.extract.text, in: $inputs.pdf }
+  tables: { use: document.extract.tables, in: $inputs.pdf, with: {"format":"json"} }
+  attachments: { use: document.extract.attachments, in: $inputs.pdf, with: { allow_empty: true } }
+  page: { use: document.render.pages, in: $inputs.pdf, with: {"page":1,"dpi":150} }

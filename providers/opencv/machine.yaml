@@ -1,7 +1,7 @@
 machine: opencv
 kind: provider
 implements: provider-protocol@1
-summary: Track faces with YuNet and render 3D shot previews with OpenCV on the CPU.
+summary: Track faces with YuNet, pin artwork to moving surfaces, remove passers-by and render 3D shot previews with OpenCV on the CPU.
 
 upstream:
   repo: https://github.com/opencv/opencv-python
@@ -28,10 +28,15 @@ entry: src/adapter.py
 fusable: false
 
 bindings:
+  - image.composite.merge-exposures@1
+  - image.composite.panorama@1
+  - video.analyze.global-motion@1
   - video.analyze.track-faces@1
+  - video.composite.replace-surface@1
   - video.generate.blocking@1
+  - video.restore.remove-object@1
 
-version: 0.1.1
+version: 0.5.0
 status: experimental
 license: Apache-2.0
 maintainers: []

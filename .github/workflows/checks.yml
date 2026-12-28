@@ -34,7 +34,8 @@ permissions:
 jobs:
   checks:
     name: checks (${{ matrix.os }})
-    timeout-minutes: 20
+    # Allow the Ubuntu and Windows provider suites enough time to finish.
+    timeout-minutes: ${{ matrix.os == 'windows-latest' && 40 || matrix.os == 'ubuntu-latest' && 30 || 20 }}
     strategy:
       fail-fast: false
       matrix:

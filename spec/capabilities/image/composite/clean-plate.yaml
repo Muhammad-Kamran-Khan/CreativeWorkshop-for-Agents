@@ -1,0 +1,25 @@
+capability: image.composite.clean-plate
+version: 1.0.0
+summary: Recover a static background from three aligned frames with moving distractions.
+inputs:
+  image:
+    type: Image
+    primary: true
+  middle:
+    type: Image
+    description: Second view at a different instant.
+  last:
+    type: Image
+    description: Third view at a different instant.
+outputs:
+  image:
+    type: Image
+    primary: true
+settings:
+  tolerance:
+    type: number
+    minimum: 0
+    maximum: 0.5
+    default: 0.035
+    description: Two identical samples always win. Otherwise average colors within this mean RGB difference of the chosen sample. Use 0 to keep that sample exactly.
+deterministic: true

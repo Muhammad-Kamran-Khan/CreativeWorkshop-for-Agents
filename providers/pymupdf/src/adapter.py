@@ -1,4 +1,7 @@
 """PyMuPDF provider: speaks provider-protocol@1 for permanent PDF redaction."""
+import csv
+import functools
+import hashlib
 import html
 import io
 import json
@@ -7,11 +10,17 @@ import os
 import re
 import shutil
 import sys
+import tempfile
+import unicodedata
+import zipfile
 import zlib
+from collections import Counter
+from pathlib import PureWindowsPath
 from urllib.parse import unquote, unquote_plus
 
 import fitz
 from fitz import mupdf
+from PIL import Image, ImageChops, ImageCms, ImageFilter, ImageMath, ImageOps, ImageSequence
 
 PROVIDER = "pymupdf"
 fitz.set_messages(stream=sys.stderr)    # MuPDF prints warnings about damaged files, which must not mix with the replies
@@ -98,10 +107,128 @@ def _drop_links(pdf, page, mentions):
     return dropped
 
 
-def _find(page, term):
-    """Where the page says a term, also outside the visible area."""
+# Programs swap these for what was typed: O'Brien becomes O\u2019Brien, and a phone number gets a longer dash.
+SAME_CHARACTER = {**dict.fromkeys("\u2018\u2019\u201a\u201b\u2032\u00b4`\u02bc", "'"), **dict.fromkeys("\u201c\u201d\u201e\u201f\u2033\u00ab\u00bb", '"'),
+                  **dict.fromkeys("\u2010\u2011\u2012\u2013\u2014\u2015\u2212", "-")}
+UNSEEN = set("\u00ad\u200b\u200c\u200d\u200e\u200f\u2060\ufeff")
+
+
+@functools.lru_cache(maxsize=None)
+def _letters(character):
+    """What a character says, however it is written: ligatures, accents, quotes, dashes and spaces have many forms."""
+    if character in UNSEEN:
+        return ""
+    if character.isspace():
+        return " "
+    character = SAME_CHARACTER.get(character, character)
+    # A small raised 2 or a half is not the same as the digits in it.
+    form = "NFD" if unicodedata.decomposition(character).startswith(("<super>", "<sub>", "<fraction>")) else "NFKD"
+    return "".join(SAME_CHARACTER.get(c, c) for c in unicodedata.normalize(form, character).casefold())
+
+
+def _plain_text(text):
+    return re.sub(" +", " ", "".join(map(_letters, text)))
+
+
+# Jose is not a part of José.
+WHOLE_LETTER = "(?![\u0300-\u036f])"
+
+
+def _pattern(term):
+    """Match a term also where a line ends inside it: _read writes \r after a line that was full, and \n after others."""
+    words = []
+    for word in _plain_text(term).split():
+        pattern = re.escape(word[0])
+        for before, after in zip(word, word[1:]):
+            if before == "-":
+                pattern += r"(?: ?[\n\r])?"
+            elif len(word) >= 8 or min(before, after) >= "\u2e80":
+                # A long address or number, and Chinese or Japanese, goes on in the next line without a hyphen.
+                pattern += r"(?:-? ?\r|- ?\n)?" if before.isalpha() and after.isalpha() else r"(?: ?\r)?"
+            elif before.isalpha() and after.isalpha():
+                pattern += r"(?:- ?[\n\r])?"
+            pattern += re.escape(after)
+        words.append(pattern)
+    return re.compile(r"[ \n\r]+".join(words) + WHOLE_LETTER) if words else None
+
+
+def _breaks(block):
+    """What follows each line of a block: \r if the next letter had no room in it, so not after a cell or a list entry."""
+    spans = []
+    for line in block:
+        (right, down), letters = line["dir"], [c["bbox"] for span in line["spans"] for c in span["chars"] if not c["c"].isspace()]
+        # How far the first letter, the last one and the whole line reach along the line, and how far down it is.
+        along = [sorted((x0 * right + y0 * down, x1 * right + y1 * down)) for x0, y0, x1, y1 in letters]
+        spans.append((len(along), along[0], max(end for _, end in along),
+                      letters[0][1] * right - letters[0][0] * down) if along else None)
+    edge = max((span[2] for span in spans if span), default=0)
+    for span, following in zip(spans, [*spans[1:], None]):
+        if not span or not following or span[0] < 8:
+            yield "\n"
+            continue
+        start, end = following[1]
+        yield "\r" if following[3] > span[3] and start < span[2] and span[2] + end - start > edge - 0.5 else "\n"
+
+
+def _read(page):
+    """The text of a page, also outside the visible area, and the place of every letter in it."""
     text = page.get_textpage(clip=fitz.INFINITE_RECT(), flags=(fitz.TEXTFLAGS_SEARCH | fitz.TEXT_IGNORE_ACTUALTEXT) & ~fitz.TEXT_MEDIABOX_CLIP)
-    return page.search_for(term, textpage=text)
+    said, places = [], []
+    for block in page.get_text("rawdict", textpage=text)["blocks"]:
+        lines = block.get("lines", ())
+        for line, after in zip(lines, _breaks(lines)):
+            # A soft hyphen is invisible inside a word. At a line break it
+            # marks a split word even on a short line. Keep its box too.
+            last = next((char for span in reversed(line["spans"]) for char in reversed(span["chars"])
+                         if char["c"] == "\u00ad" or _letters(char["c"]).strip()), None)
+            for char in (char for span in line["spans"] for char in span["chars"]):
+                plain = "-" if char is last and char["c"] == "\u00ad" else _letters(char["c"])
+                if plain != " " or said and said[-1] not in " \n\r":
+                    said += plain
+                    places += [char["bbox"]] * len(plain)
+            said.append(after)
+            places.append(None)
+    return text, "".join(said), places
+
+
+def _find(page, term, read):
+    """Where the page says a term."""
+    text, said, places = read
+    hits = page.search_for(term, textpage=text)
+    pattern = _pattern(term)
+    for match in pattern.finditer(said) if pattern else ():
+        row = None
+        for place in [*places[match.start():match.end()], None]:
+            if place is not None:
+                row = fitz.Rect(place) if row is None else row | place
+            elif row is not None:
+                if not any(hit.contains(row + (0.1, 0.1, -0.1, -0.1)) for hit in hits):
+                    hits.append(row)
+                row = None
+    return hits
+
+
+def _remove_words(page, hits, places, fill):
+    """Cover the words and remove them, but not the letters of the lines around them.
+
+    MuPDF removes every letter that a box touches, and the boxes of letters overlap when lines are close. So the
+    letters go with a spot in the middle of each. Pictures and drawings go below the whole box.
+    """
+    if next(page.annots(types=[fitz.PDF_ANNOT_REDACT]), None):
+        page.apply_redactions()  # Marks that somebody else left in the file go with all that is below them.
+    for hit in hits:
+        page.add_redact_annot(hit, fill=fill)
+    page.apply_redactions(text=fitz.PDF_REDACT_TEXT_NONE)
+    letters = [((x0 + x1) / 2, (y0 + y1) / 2, (x1 - x0) / 10, (y1 - y0) / 10) for x0, y0, x1, y1 in filter(None, places)]
+    for left, top, right, bottom in hits:
+        spots = [(x - w, y - h, x + w, y + h) for x, y, w, h in letters if left <= x <= right and top <= y <= bottom]
+        strip = [side(numbers) for side, numbers in zip((min, min, max, max), zip(*spots))]
+        # One strip does for a straight word.
+        if spots and min(strip[2] - strip[0], strip[3] - strip[1]) < 0.5 * min(right - left, bottom - top):
+            spots = [strip]
+        for spot in spots:
+            page.add_redact_annot(spot, fill=False)
+    page.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
 
 
 def _stream_mentions(obj, mentions):
@@ -158,12 +285,12 @@ def _drop_spoken_text(doc, pdf, xrefs, terms):
             for key, pieces in words.items():
                 obj = mupdf.pdf_dict_gets(props, key)
                 if mupdf.pdf_is_string(obj):
-                    pieces.append((mupdf.pdf_to_text_string(obj).casefold(), xref, start, end, props))
+                    pieces.append((_plain_text(mupdf.pdf_to_text_string(obj)), xref, start, end, props))
                     streams[xref] = data
     for key, pieces in words.items():
         text = "".join(piece[0] for piece in pieces)
         for term in terms:
-            needle = term.casefold()
+            needle = _plain_text(term)
             if not needle or needle not in text:
                 continue
             match, offset = text.find(needle), 0
@@ -313,8 +440,10 @@ def pdf_redact(inp, s, out_dir):
             raise ValueError("box must contain four finite coordinates (x0,y0,x1,y1)")
         rect = fitz.Rect(parts)
 
+    plain_terms = [re.compile(re.escape(plain) + WHOLE_LETTER) for plain in map(_plain_text, terms) if plain.strip()]
+
     def mentions(*values):
-        return any(t.casefold() in str(v or "").casefold() for t in terms for v in values)
+        return any(plain.search(text) for text in (_plain_text(str(v)) for v in values if v) for plain in plain_terms)
 
     out = os.path.join(out_dir, "redacted.pdf")
     redactions = 0
@@ -337,11 +466,20 @@ def pdf_redact(inp, s, out_dir):
         for idx, page in enumerate(doc, start=1):
             changed = boxed = False
             spoken_terms = list(terms)
+            read = _read(page) if terms else None
+            hits = []
             for term in terms:
-                for hit in _find(page, term):
+                hits += _find(page, term, read)
+            if hits:
+                _remove_words(page, hits, read[2], fill)
+                read = _read(page)
+                left = [hit for term in terms for hit in _find(page, term, read)]
+                for hit in left:
                     page.add_redact_annot(hit, fill=fill)
-                    redactions += 1
-                    changed = True
+                if left:
+                    page.apply_redactions()
+                redactions += len(hits)
+                changed = True
             if rect is not None and (page_num == 0 or page_num == idx):
                 if not rect.intersects(page.rect * page.derotation_matrix):
                     raise ValueError(f"box must cover a nonempty area on page {idx}")
@@ -350,10 +488,9 @@ def pdf_redact(inp, s, out_dir):
                     spoken_terms.extend(word[4] for word in page.get_text("words", flags=flags)
                                         if rect.intersects(fitz.Rect(word[:4])))
                 page.add_redact_annot(rect, fill=fill)
+                page.apply_redactions()
                 redactions += 1
                 changed = boxed = True
-            if changed:
-                page.apply_redactions()
             contents = page.get_contents() + [form[0] for form in page.get_xobjects()]
             hidden = _drop_spoken_text(doc, pdf, contents, spoken_terms)
             if not changed:
@@ -388,10 +525,11 @@ def pdf_redact(inp, s, out_dir):
             # Picture descriptions, field names, scripts, custom properties and so on
             redactions += _drop_destinations(pdf, mentions)
             redactions += _blank_texts(pdf, mentions)
-        for idx, page in enumerate(doc, start=1):
-            if terms and (mentions(page.get_text()) or any(_find(page, term) for term in terms)):
+        for idx, page in enumerate(doc if terms else (), start=1):
+            read = _read(page)
+            if mentions(page.get_text()) or any(_find(page, term, read) for term in terms):
                 raise ValueError(f"page {idx} still has a term that could not be removed; cover it with box instead")
-        doc.save(out, garbage=4, deflate=True)
+        doc.save(out, garbage=4, deflate=True, no_new_id=True)
     return {"document": {"path": out, "format": "pdf",
                          "props": {"format": "pdf", "pages": page_count, "redactions": redactions,
                                    "unsearchable_pages": unsearchable,
@@ -475,12 +613,453 @@ def pdf_compress(inp, s, out_dir):
         for xref, shown in resolutions.items():
             if xref not in shared_masks and shown > dpi + 18:    # a smaller gain is not worth the lost detail
                 _shrink_picture(doc, xref, dpi / shown, quality, shared_masks)
-        doc.save(out, garbage=4, deflate=deflate)
+        doc.save(out, garbage=4, deflate=deflate, no_new_id=True)
     if os.path.getsize(out) > bytes_in:
         shutil.copyfile(inp, out)
     return {"document": {"path": out, "format": "pdf",
                          "props": {"format": "pdf", "pages": page_count,
                                    "bytes_in": bytes_in, "bytes": os.path.getsize(out)}}}
+
+
+def _bake_for_print(doc):
+    # show_pdf_page imports page content only. Bake appearances on the in-memory
+    # source, excluding screen-only notes and fields that bake would also draw.
+    pdf = mupdf.pdf_document_from_fz_document(doc.this)
+    printable = False
+    for index in range(len(doc)):
+        page = mupdf.pdf_load_object(pdf, doc.page_xref(index))
+        annots = mupdf.pdf_dict_gets(page, "Annots")
+        for i in reversed(range(mupdf.pdf_array_len(annots))):
+            annot = mupdf.pdf_array_get(annots, i)
+            flags = mupdf.pdf_to_int(mupdf.pdf_dict_gets(annot, "F"))
+            if flags & fitz.PDF_ANNOT_IS_PRINT and not flags & fitz.PDF_ANNOT_IS_HIDDEN:
+                printable = True
+            else:
+                mupdf.pdf_array_delete(annots, i)
+    if printable:
+        doc.bake(annots=True, widgets=True)
+
+
+def _insert_pages(result, source, start=0, stop=None):
+    """Copy a page range, translating internal links into the destination's page numbers."""
+    if stop is None:
+        stop = len(source)
+    offset = len(result) - start
+    result.insert_pdf(source, from_page=start, to_page=stop - 1)
+    # insert_pdf translates the destination with the matrix of the linking page.
+    # Retain the PDF coordinates and fit mode from the original target instead.
+    for index in range(start, stop):
+        originals = [link for link in source[index].get_links() if link["kind"] == fitz.LINK_GOTO
+                     and start <= link["page"] < stop]
+        if not originals:
+            continue
+        copied = [link for link in result[offset + index].get_links() if link["kind"] == fitz.LINK_GOTO]
+        for original, link in zip(originals, copied, strict=True):
+            if not link.get("xref"):
+                continue
+            target = result[offset + original["page"]]
+            destination = None
+            if original.get("xref"):
+                for key in ("Dest", "A/D"):
+                    kind, value = source.xref_get_key(original["xref"], key)
+                    if kind == "array":
+                        destination = re.match(r"^\[\s*\d+\s+\d+\s+R\b(.*)\]$", value, re.DOTALL)
+                        if destination:
+                            break
+            if destination:
+                tail = destination[1]
+            else:
+                ctm = mupdf.FzMatrix()
+                mupdf.pdf_page_transform(fitz._as_pdf_page(target), mupdf.FzRect(0), ctm)
+                point = original["to"] * fitz.Matrix(mupdf.fz_invert_matrix(ctm))
+                tail = f" /XYZ {point.x:.8f} {point.y:.8f} {original['zoom']:.8f}"
+            result.xref_set_key(link["xref"], "A/D", f"[{target.xref} 0 R{tail}]")
+
+
+def pdf_interleave(inp, s, out_dir, backs):
+    order = s.get("back_order", "same")
+    if order not in ("same", "reversed"):
+        raise ValueError("back_order must be same or reversed")
+    out = os.path.join(out_dir, "interleaved.pdf")
+    with fitz.open(inp) as front, fitz.open(backs) as back, fitz.open() as result:
+        for side, doc in (("fronts", front), ("backs", back)):
+            _require_unlocked(doc)
+            if not doc.is_pdf or not len(doc):
+                raise ValueError(f"{side} must be a PDF with at least one page")
+            if doc.get_ocgs():
+                raise ValueError(f"the {side} PDF has layers. Export a flat copy to preserve visibility")
+        if len(front) - len(back) not in (0, 1):
+            raise ValueError(f"Found {len(front)} front pages and {len(back)} back pages. "
+                             "Check for missed scans. Only the last front may lack a back")
+
+        # Copy each whole scan before rearranging pages so its internal links keep their targets.
+        _insert_pages(result, front)
+        _insert_pages(result, back)
+        pages = []
+        for i in range(len(front)):
+            pages.append(i)
+            if i < len(back):
+                j = len(back) - 1 - i if order == "reversed" else i
+                pages.append(len(front) + j)
+        result.select(pages)
+        result.save(out, deflate=True, garbage=3, no_new_id=True)
+        props = {"format": "pdf", "pages": len(result), "front_pages": len(front),
+                 "back_pages": len(back), "bytes": os.path.getsize(out)}
+    return {"document": {"path": out, "format": "pdf", "props": props}}
+
+
+def _level_scan(image):
+    # When lines of type are level, ink concentrates in fewer horizontal rows.
+    sample = image.copy()
+    sample.thumbnail((800, 800))
+    ink = sample.point(lambda v: 255 if v < 160 else 0)
+    if not ink.getbbox():
+        return image
+
+    def score(angle):
+        rotated = ink.rotate(angle, expand=True)
+        rows = rotated.resize((1, rotated.height), Image.Resampling.BOX)
+        return sum(value * value for value in rows.tobytes()) * rotated.width ** 2
+
+    coarse = max(range(-7, 8), key=score)
+    angle = max((coarse + offset / 4 for offset in range(-2, 3)), key=score)
+    if not angle or score(angle) < 1.12 * score(0):
+        return image
+    # Fit the expanded image back on the same sheet without clipping the corners.
+    return ImageOps.pad(image.rotate(angle, Image.Resampling.BICUBIC, expand=True, fillcolor=255),
+                        image.size, method=Image.Resampling.LANCZOS, color=255)
+
+
+def _clean_scan(image):
+    # Estimate paper brightness at a smaller scale so letters disappear but shadows remain.
+    paper = image.copy()
+    paper.thumbnail((600, 600))
+    paper = paper.filter(ImageFilter.MaxFilter(9)).filter(ImageFilter.GaussianBlur(3))
+    paper = paper.resize(image.size, Image.Resampling.BILINEAR)
+    return ImageMath.lambda_eval(lambda a: a["ink"] * 255 / a["paper"],
+                                 ink=image, paper=paper.point(lambda v: max(1, v))).convert("L")
+
+
+def scan_cleanup(inp, s, out_dir):
+    dpi = s.get("dpi", 200)
+    if type(dpi) is not int or not 72 <= dpi <= 300:
+        raise ValueError("dpi must be an integer between 72 and 300")
+    out = os.path.join(out_dir, "cleaned.pdf")
+    with fitz.open(inp) as source, fitz.open() as cleaned:
+        _require_unlocked(source)
+        if not source.is_pdf or not len(source):
+            raise ValueError("provide a scanned PDF with at least one page")
+        if source.is_form_pdf or source.get_ocgs() or _has_attachments(source) or source.get_toc():
+            raise ValueError("provide an image-only scan without forms, layers, attachments or bookmarks")
+        pdf = mupdf.pdf_document_from_fz_document(source.this)
+        for page in source:
+            # The page dictionary includes widgets and links whose actions MuPDF does not expose.
+            annots = mupdf.pdf_dict_gets(mupdf.pdf_load_object(pdf, page.xref), "Annots")
+            if mupdf.pdf_array_len(annots) or page.get_texttrace() or page.get_drawings():
+                raise ValueError(f"page {page.number + 1} is not an image-only scan. "
+                                 "Use the original scan before adding text or annotations")
+            rect = page.rect
+            target = cleaned.new_page(width=rect.width, height=rect.height)
+            if math.ceil(rect.width * dpi / 72) * math.ceil(rect.height * dpi / 72) > 25_000_000:
+                raise ValueError(f"page {page.number + 1} exceeds 25 million pixels. Lower the dpi")
+            pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csGRAY)
+            image = Image.frombytes("L", (pix.width, pix.height), pix.samples)
+            if image.getextrema() == (255, 255):
+                continue
+            result = _clean_scan(image)
+            if s.get("deskew", True):
+                result = _level_scan(result)
+            target.insert_image(target.rect, pixmap=fitz.Pixmap(fitz.csGRAY, *result.size, result.tobytes(), False))
+        cleaned.save(out, deflate=True, garbage=3, no_new_id=True)
+        props = {"format": "pdf", "pages": len(cleaned), "bytes": os.path.getsize(out)}
+    return {"document": {"path": out, "format": "pdf", "props": props}}
+
+
+def pdf_booklet(inp, s, out_dir):
+    paper = s.get("paper", "a4")
+    binding = s.get("binding", "left")
+    margin_mm = s.get("margin_mm", 5)
+    if paper not in ("a3", "a4", "a5", "us-letter", "us-legal"):
+        raise ValueError("paper must be a3, a4, a5, us-letter or us-legal")
+    if binding not in ("left", "right"):
+        raise ValueError("binding must be left or right")
+    if type(margin_mm) not in (int, float) or not 0 <= margin_mm <= 50:
+        raise ValueError("margin_mm must be a number between 0 and 50")
+
+    width, height = fitz.paper_size(paper.removeprefix("us-") + "-l")
+    margin = margin_mm * 72 / 25.4
+    half = width / 2
+    slots = [fitz.Rect(x + margin, margin, x + half - margin, height - margin)
+             for x in (0, half)]
+    if binding == "right":
+        slots.reverse()
+
+    out = os.path.join(out_dir, "booklet.pdf")
+    with fitz.open(inp) as source, fitz.open() as booklet:
+        _require_unlocked(source)
+        if not source.is_pdf or not len(source):
+            raise ValueError("a booklet needs a PDF with at least one page")
+        # show_pdf_page copies the artwork without the document's layer visibility settings.
+        if source.get_ocgs():
+            raise ValueError("this PDF has layers that could reveal hidden artwork when printed. "
+                             "Export a flat PDF with only the artwork you want to print")
+        _bake_for_print(source)
+        blanks = -len(source) % 4
+        total = len(source) + blanks
+        # Work inwards from the covers. Each sheet has a front and a back.
+        for low in range(0, total // 2, 2):
+            high = total - 1 - low
+            for pair in ((high, low), (low + 1, high - 1)):
+                side = booklet.new_page(width=width, height=height)
+                for slot, index in zip(slots, pair):
+                    if index >= len(source):
+                        continue
+                    page = source[index]
+                    # Import the unrotated crop box, then apply the clockwise
+                    # display rotation in the placement (positive is counterclockwise).
+                    rotation = page.rotation
+                    if rotation:
+                        page.set_rotation(0)
+                    side.show_pdf_page(slot, source, index, rotate=-rotation)
+        booklet.save(out, deflate=True, no_new_id=True)
+    return {"document": {"path": out, "format": "pdf",
+                         "props": {"format": "pdf", "pages": total // 2, "sheets": total // 4,
+                                   "blank_pages": blanks, "bytes": os.path.getsize(out)}}}
+
+
+def _visible_pdf_links(page):
+    hidden = fitz.PDF_ANNOT_IS_HIDDEN | fitz.PDF_ANNOT_IS_NO_VIEW | fitz.PDF_ANNOT_IS_INVISIBLE
+    for link in page.get_links():
+        if link.get("xref", 0) > 0:
+            kind, flags = page.parent.xref_get_key(link["xref"], "F")
+            if kind == "int" and int(flags) & hidden:
+                continue
+        yield link
+
+
+def _copy_imposed_links(output, page_links, placements):
+    for (bounds, links), (sheet_number, transform) in zip(page_links, placements, strict=True):
+        sheet = output[sheet_number]
+        for link in links:
+            area = link["from"] & bounds
+            if area.is_empty:
+                continue
+            kind = link["kind"]
+            placed = {"kind": kind, "from": area * transform}
+            if kind == fitz.LINK_URI:
+                placed["uri"] = link["uri"]
+            elif kind == fitz.LINK_GOTO and 0 <= link["page"] < len(placements):
+                target_sheet, target_transform = placements[link["page"]]
+                placed.update(page=target_sheet, to=link["to"] * target_transform)
+            else:
+                continue
+            sheet.insert_link(placed)
+
+
+def pdf_impose(inp, s, out_dir):
+    pages_per_sheet = s.get("pages_per_sheet", 2)
+    paper = s.get("paper", "a4").removeprefix("us-")
+    orientation = s.get("orientation", "landscape")
+    width, height = fitz.paper_size(f"{paper}-{orientation[0]}")
+    margin = s.get("margin_mm", 5) * 72 / 25.4
+    columns = (0, 1) if s.get("binding", "left") == "left" else (1, 0)
+    rows = pages_per_sheet // 2
+    cell_width, cell_height = width / 2, height / rows
+    if min(cell_width, cell_height) <= 2 * margin:
+        raise ValueError("the margins leave no room for pages. Reduce margin_mm or choose larger paper")
+    slots = [fitz.Rect(col * cell_width + margin, row * cell_height + margin,
+                       (col + 1) * cell_width - margin, (row + 1) * cell_height - margin)
+             for row in range(rows) for col in columns]
+
+    out = os.path.join(out_dir, "imposed.pdf")
+    with fitz.open(inp) as source, fitz.open() as output:
+        _require_unlocked(source)
+        if not source.is_pdf or not len(source):
+            raise ValueError("provide a PDF with at least one page")
+        # Importing page content would discard the document's layer visibility settings.
+        if source.get_ocgs():
+            raise ValueError("this PDF has layers that could reveal hidden artwork when printed. "
+                             "Export a flat PDF with only the artwork you want to print")
+
+        # Read links in the displayed crop's coordinates before baking print
+        # appearances or clearing the source rotations for show_pdf_page.
+        page_links = [(page.rect, list(_visible_pdf_links(page))) for page in source]
+        _bake_for_print(source)
+
+        placements = []
+        for index, page in enumerate(source):
+            sheet_number, slot_number = divmod(index, pages_per_sheet)
+            if slot_number == 0:
+                sheet = output.new_page(width=width, height=height)
+            slot = slots[slot_number]
+            display, _ = page_links[index]
+            if display.is_empty or display.is_infinite:
+                raise ValueError(f"page {index + 1} has invalid dimensions and cannot fit on the sheet")
+            scale = min(slot.width / display.width, slot.height / display.height)
+            center = (slot.tl + slot.br) / 2
+            half = fitz.Point(display.width * scale / 2, display.height * scale / 2)
+            placed = fitz.Rect(center - half, center + half)
+            placements.append((sheet_number, display.torect(placed)))
+            if page.get_contents():
+                angle = page.rotation
+                if angle:
+                    page.set_rotation(0)
+                sheet.show_pdf_page(placed, source, index, rotate=-angle)
+
+        _copy_imposed_links(output, page_links, placements)
+        output.save(out, deflate=True, no_new_id=True)
+        count = len(output)
+    return {"document": {"path": out, "format": "pdf",
+                         "props": {"format": "pdf", "pages": count, "bytes": os.path.getsize(out)}}}
+
+
+def _split_paths(value):
+    """Prefer the shortest existing name that leaves a valid list, including empty slots."""
+    pieces = value.split(",")
+    count = len(pieces)
+
+    def name(start, end):
+        return ",".join(pieces[start:end]).strip()
+
+    def file_end(start, ends):
+        for end in ends:
+            path = name(start, end)
+            if not path or os.path.isfile(path):
+                return end
+
+    # Build valid suffixes backwards. Try the nearest boundary first, as in the original list.
+    whole = {count: count}
+    for start in reversed(range(count)):
+        end = file_end(start, reversed(whole))
+        if end:
+            whole[start] = end
+
+    paths, start = [], 0
+    while start < count:
+        end = whole.get(start) or file_end(start, range(start + 1, count + 1))
+        if not end:
+            # Report the first missing name, without splitting an existing folder at a dot.
+            limit = next(e for e in reversed(whole) if e > start)
+            folder = os.path.dirname(name(start, limit))
+            first = start + (folder.count(",") if folder and os.path.isdir(folder) else 0)
+            end = next((e for e in range(first + 1, limit)
+                        if os.path.splitext(pieces[e - 1].strip())[1][1:].isalnum()), limit)
+            paths.append(name(start, end))
+            break
+        if path := name(start, end):
+            paths.append(path)
+        start = end
+    return paths
+
+
+def _bare_jpeg(data):
+    """The same compressed picture without camera notes such as the place, comments, previews and hidden pictures.
+    Only the colour profile and what a decoder needs stay, so no pixel is compressed again."""
+    kept, at = [data[:2]], 2
+    while at + 4 <= len(data):
+        if data[at] != 0xFF:
+            break
+        marker = data[at + 1]
+        if marker == 0xFF:                      # padding before a marker
+            at += 1
+            continue
+        if marker == 0xD9:                      # phones store more pictures, with their own notes, after the end
+            return b"".join(kept) + b"\xff\xd9"
+        end = at + 2 + int.from_bytes(data[at + 2:at + 4], "big")
+        if marker == 0xDA:                      # then the pixels, up to the next real marker
+            while (end := data.find(b"\xff", end)) >= 0 and data[end + 1:end + 2] in PIXEL_MARKERS:
+                end += 2
+            if end < 0:
+                break
+        part = data[at:end]
+        notes = 0xE0 <= marker <= 0xEF or marker == 0xFE
+        if marker == 0xE0 and part[4:9] == b"JFIF\0" and len(part) >= 18:
+            kept.append(b"\xff\xe0\x00\x10" + part[4:16] + b"\0\0")       # its header, without the small preview
+        elif not notes or marker == 0xEE or part[4:16] == b"ICC_PROFILE\0":
+            kept.append(part)
+        at = end
+    return b"".join(kept) + b"\xff\xd9"
+
+
+PIXEL_MARKERS = {bytes([n]) for n in (0, *range(0xD0, 0xD8))}
+
+
+def _plain_picture(image):
+    """Upright 8-bit gray or RGB on white, as PNG data, and its size."""
+    image = ImageOps.exif_transpose(image)
+    profile = image.info.get("icc_profile")
+    if image.mode.startswith("I;16"):           # convert() would clip 16-bit grays to white
+        image = image.convert("I").point(lambda value: (value + 128) / 257).convert("L")
+    elif image.mode in ("I", "F"):
+        raise ValueError("its pixels are measurements, not a picture; save it as an ordinary PNG first")
+    elif image.mode == "CMYK" and profile:
+        image = ImageCms.profileToProfile(image, ImageCms.ImageCmsProfile(io.BytesIO(profile)),
+                                          ImageCms.createProfile("sRGB"), outputMode="RGB")
+        profile = None
+    if image.has_transparency_data:
+        image = image.convert("RGBA")
+        image = Image.alpha_composite(Image.new("RGBA", image.size, "white"), image)
+    if image.mode not in ("L", "RGB"):
+        image = image.convert("L" if image.mode == "1" else "RGB")
+    space = profile and ImageCms.ImageCmsProfile(io.BytesIO(profile)).profile.xcolor_space.strip()
+    buf = io.BytesIO()
+    image.save(buf, "PNG", icc_profile=profile if space == {"L": "GRAY", "RGB": "RGB"}[image.mode] else None)
+    return buf.getvalue(), image.size
+
+
+def _pictures(path):
+    """The pictures of a file as (data, shown size, turn). A photo keeps its own compressed pixels."""
+    with Image.open(path) as image:
+        if image.format in ("JPEG", "MPO"):
+            turn = {None: 0, 1: 0, 3: 180, 6: 90, 8: 270}.get(image.getexif().get(0x0112))
+            image.load()                        # finds a photo that was cut short
+            if turn is not None and image.mode in ("L", "RGB"):
+                with open(path, "rb") as f:
+                    size = image.size[::-1] if turn in (90, 270) else image.size
+                    yield _bare_jpeg(f.read()), size, turn
+                return
+            yield *_plain_picture(image), 0
+            return
+        if image.format != "TIFF" and getattr(image, "n_frames", 1) > 1:
+            raise ValueError("it is an animation; extract the frames first and choose the ones you need")
+        for frame in ImageSequence.Iterator(image):         # a scanner can save many pages in one TIFF
+            yield *_plain_picture(frame), 0
+
+
+def images_to_pdf(inp, s, out_dir):
+    paper, orientation = s.get("paper", "a4"), s.get("orientation", "auto")
+    margin_mm = s.get("margin_mm", 10)
+    if paper not in ("a3", "a4", "a5", "us-letter", "us-legal", "picture"):
+        raise ValueError("paper must be a3, a4, a5, us-letter, us-legal or picture")
+    if orientation not in ("auto", "portrait", "landscape"):
+        raise ValueError("orientation must be auto, portrait or landscape")
+    if type(margin_mm) not in (int, float) or not 0 <= margin_mm <= 50:
+        raise ValueError("margin_mm must be a number between 0 and 50")
+    margin = margin_mm * 72 / 25.4
+    paths = [inp] + _split_paths(str(s.get("extra_images") or ""))
+    for path in paths:
+        if not os.path.isfile(path):
+            raise ValueError(f"picture not found: {path}")
+    out = os.path.join(out_dir, "pictures.pdf")
+    with fitz.open() as doc:
+        for number, path in enumerate(paths, 1):
+            try:
+                for data, (wide, high), turn in _pictures(path):
+                    if paper == "picture":      # as long as an A4 sheet, in the shape of the picture
+                        scale = fitz.paper_size("a4")[1] / max(wide, high)
+                        width, height = wide * scale + 2 * margin, high * scale + 2 * margin
+                    else:
+                        width, height = fitz.paper_size(paper.removeprefix("us-"))
+                        if orientation == "landscape" or orientation == "auto" and wide > high:
+                            width, height = height, width
+                    page = doc.new_page(width=width, height=height)
+                    space = page.rect + (margin, margin, -margin, -margin)
+                    page.insert_image(space, stream=data, rotate=-turn)
+            except Exception as exc:
+                raise ValueError(f"picture {number} ({os.path.basename(path)}) could not be added: {exc}") from exc
+        doc.save(out, garbage=3, deflate=True, no_new_id=True)
+        props = {"format": "pdf", "pages": len(doc), "pictures": len(paths), "bytes": os.path.getsize(out)}
+    return {"document": {"path": out, "format": "pdf", "props": props}}
 
 
 def vector_to_svg(inp, s, out_dir):
@@ -496,6 +1075,77 @@ def vector_to_svg(inp, s, out_dir):
         f.write(svg)
     return {"vector": {"path": out, "format": "svg",
                        "props": {"format": "svg", "page": page_num, "bytes": os.path.getsize(out)}}}
+
+
+def _attachment_key(name):
+    """The name as a file system that ignores case, Unicode form and trailing dots or spaces sees it."""
+    return unicodedata.normalize("NFC", name).rstrip(" .").casefold()
+
+
+def _attachments(doc):
+    """Each embedded file as (name, description, page or None, contents): the document's own first, then page notes.
+
+    The file specification is read directly because PyMuPDF's embfile_info and file_info misread Unicode names."""
+    pdf = mupdf.pdf_document_from_fz_document(doc.this)
+    tree = mupdf.pdf_load_name_tree(pdf, mupdf.pdf_new_name("EmbeddedFiles"))
+    found = [(None, mupdf.pdf_to_name(mupdf.pdf_dict_get_key(tree, i)), mupdf.pdf_dict_get_val(tree, i))
+             for i in range(mupdf.pdf_dict_len(tree))]
+    for number in range(len(doc)):
+        annots = mupdf.pdf_dict_gets(mupdf.pdf_load_object(pdf, doc.page_xref(number)), "Annots")
+        for i in range(mupdf.pdf_array_len(annots)):
+            annot = mupdf.pdf_array_get(annots, i)
+            if mupdf.pdf_to_name(mupdf.pdf_dict_gets(annot, "Subtype")) == "FileAttachment":
+                found.append((number + 1, "", mupdf.pdf_dict_gets(annot, "FS")))
+    for page, key, spec in found:
+        if not mupdf.pdf_is_embedded_file(spec):
+            continue    # a link to a file outside the PDF has nothing to extract
+        name = next((text for text in (mupdf.pdf_to_text_string(mupdf.pdf_dict_gets(spec, k)) for k in ("UF", "F"))
+                     if text), key)
+        description = mupdf.pdf_to_text_string(mupdf.pdf_dict_gets(spec, "Desc"))
+        yield name, description, page, mupdf.pdf_load_embedded_file_contents(spec).fz_buffer_extract()
+
+
+def extract_attachments(inp, s, out_dir):
+    out = os.path.join(out_dir, "attachments.zip")
+    files, taken = [], {_attachment_key("manifest.json"): ("manifest.json", None)}
+    with fitz.open(inp) as doc:
+        _require_unlocked(doc)
+        if not doc.is_pdf:
+            raise ValueError("attached files can only be extracted from a PDF")
+        for name, description, page, data in _attachments(doc):
+            key = _attachment_key(name)
+            if not key or re.search(r"[/\\:\x00-\x1f\x7f]", name):
+                raise ValueError(f"the attached file {name!r} has a name that could be saved outside the folder "
+                                 "it is extracted to. Rename it in a PDF editor and try again")
+            digest = hashlib.sha256(data).hexdigest()
+            if key in taken:
+                first, first_digest = taken[key]
+                if digest == first_digest:
+                    continue    # the same file attached twice
+                if first_digest is None:
+                    raise ValueError(f"the attached file {name!r} would overwrite manifest.json, which lists the "
+                                     "extracted files. Rename it in a PDF editor and try again")
+                raise ValueError(f"the attached files {first!r} and {name!r} would overwrite each other once "
+                                 "extracted. Rename one of them in a PDF editor and try again")
+            # Windows ZIP extraction replaces illegal characters with underscores,
+            # so even two different member names may target the same file.
+            if re.search(r'[<>"|?*]', name) or name.endswith((" ", ".")) or PureWindowsPath(name).is_reserved():
+                raise ValueError(f"the attached file {name!r} cannot keep its name on Windows. "
+                                 "Rename it in a PDF editor and try again")
+            taken[key] = (name, digest)
+            files.append({"name": name, "bytes": len(data), "sha256": digest, "description": description,
+                          "page": page, "data": data})
+    if not files and not s.get("allow_empty", False):
+        raise ValueError("this PDF has no embedded files to extract")
+    with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for entry in files:
+            archive.writestr(zipfile.ZipInfo(entry["name"], date_time=(2020, 1, 1, 0, 0, 0)), entry.pop("data"),
+                             compress_type=zipfile.ZIP_DEFLATED)
+        manifest = json.dumps({"files": files}, ensure_ascii=False, indent=2).encode("utf-8")
+        archive.writestr(zipfile.ZipInfo("manifest.json", date_time=(2020, 1, 1, 0, 0, 0)), manifest,
+                         compress_type=zipfile.ZIP_DEFLATED)
+    return {"archive": {"path": out, "format": "zip",
+                        "props": {"format": "zip", "count": len(files), "bytes": os.path.getsize(out)}}}
 
 
 def _draw_position(doc, page, ocgs):
@@ -573,7 +1223,8 @@ def _answers(path):
     """Accept named answers or an edited export. An omitted answer leaves the field alone."""
     try:
         with open(path, encoding="utf-8-sig") as f:
-            data = json.load(f, object_pairs_hook=_unique_answers)
+            # Keep the supplied digits for form text, including trailing zeros and exponents.
+            data = json.load(f, object_pairs_hook=_unique_answers, parse_float=str)
     except json.JSONDecodeError as exc:
         raise ValueError(f"the data file is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
@@ -641,17 +1292,20 @@ def _state(button):
     return _plain(button.on_state()) if (button.button_states() or {}).get("normal") else "Yes"
 
 
-def _button_value(name, fields, value):
+def _button_value(name, fields, value, *, csv_values=False):
     """The state to switch on, or False for none."""
     states = list(dict.fromkeys(_state(f) for f in fields))
     if value is False or value == "" or value == "Off":
         return False
     if isinstance(value, str) and value in states:
         return value
-    if fields[0].field_type == fitz.PDF_WIDGET_TYPE_CHECKBOX and len(states) == 1:
-        if value is True:
-            return states[0]
-        raise ValueError(f"field {name!r} is a checkbox: use true or false, got {value!r}")
+    if fields[0].field_type == fitz.PDF_WIDGET_TYPE_CHECKBOX:
+        if csv_values and value == "false":
+            return False
+        if len(states) == 1:
+            if value is True or (csv_values and value == "true"):
+                return states[0]
+            raise ValueError(f"field {name!r} is a checkbox: use true or false, got {value!r}")
     raise ValueError(f"field {name!r} has no choice {value!r}. Its choices are: {', '.join(map(str, states))}")
 
 
@@ -859,7 +1513,7 @@ def _check_form(doc):
     if doc.xref_get_key(catalog, "AcroForm/XFA")[0] != "null":
         raise ValueError("this form has XFA data. Use a PDF with only AcroForm fields to preserve the other answers")
     if doc.xref_get_key(catalog, "Perms/DocMDP")[0] != "null":
-        raise ValueError("this PDF is signed, and filling it in would break the signature")
+        raise ValueError("this PDF is signed, and editing it would break the signature")
     pdf = mupdf.pdf_document_from_fz_document(doc.this)
     fields = mupdf.pdf_dict_getp(mupdf.pdf_load_object(pdf, catalog), "AcroForm/Fields")
     # A signature can be on a parent or have no page annotation at all.
@@ -875,14 +1529,198 @@ def _check_form(doc):
                 seen.add(xref)
             kind = mupdf.pdf_to_name(mupdf.pdf_dict_gets(field, "FT")) or inherited
             if kind == "Sig" and mupdf.pdf_dict_gets(field, "V").m_internal:
-                raise ValueError("this PDF is signed, and filling it in would break the signature")
+                raise ValueError("this PDF is signed, and editing it would break the signature")
             kids = mupdf.pdf_dict_gets(field, "Kids")
             if kids.m_internal:
                 pending.append((kids, kind))
 
 
+def _goes_on(line, following, width):
+    """Whether a heading goes on in the next line of its block. width is that of the text on the page.
+
+    Then its size stays, and the next word had no room in this line. In a list of short headings it had.
+    """
+    box, title, size = line["box"], following["title"], line["size"]
+    after = following["box"]
+    if size != following["size"] or re.match(r"(?:\d+(?:\.\d+)*[.)]|[^\w\s])\s", title):
+        return False
+    if abs(after.y0 - box.y0) < size / 2:           # a number apart from its heading, on the same line
+        return bool(re.fullmatch(r"\d{1,2}(?:\.\d+)*[.)]?", line["title"]) and re.search(r"[^\W\d]", title)
+                    and 0 <= after.x0 - box.x1 < 3 * size)
+    word = after.width * (len(title.split()[0]) + 1) / len(title)
+    return box.y0 < after.y0 < box.y0 + 2 * size and box.width + 1.1 * word > width
+
+
+def _joined(title, following):
+    # A word can go on in the next line. A hyphen that is only there for the break goes.
+    if title.endswith("\u2010"):
+        return title + following
+    if title.endswith("\u00ad"):
+        return title[:-1] + following
+    return title + (" " if re.search(r"[^\w]-$|[^-]$", title) else "") + following
+
+
+def _heading_outline(doc, minimum):
+    sizes, margins, lines = Counter(), Counter(), []
+    for page in doc:
+        for field in page.widgets(types=[fitz.PDF_WIDGET_TYPE_SIGNATURE]):
+            if doc.xref_get_key(field.xref, "V")[0] != "null":
+                raise ValueError("this PDF is signed, and editing it would break the signature")
+        flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
+        for block, content in enumerate(page.get_text("dict", flags=flags, sort=True)["blocks"]):
+            for line in content.get("lines", []):
+                # Invisible OCR and other unpainted text must not become visible bookmark titles.
+                spans = [s for s in line["spans"] if s["char_flags"] & 24 and s["alpha"]]
+                title = " ".join("".join(s["text"] for s in spans).split())
+                if not title:
+                    continue
+                size = round(max(spans, key=lambda s: len(s["text"].strip()))["size"], 1)
+                sizes[size] += len(title)
+                box = fitz.Rect(line["bbox"]) * page.rotation_matrix
+                margin = box.y1 < page.rect.height * 0.1 or box.y0 > page.rect.height * 0.9
+                if margin:
+                    margins[title] += 1
+                lines.append({"page": page.number, "block": block, "box": box, "title": title, "size": size, "margin": margin})
+
+    if not minimum and sizes:
+        minimum = sizes.most_common(1)[0][0] * 1.15
+    edges = {}
+    for line in lines:
+        left, right = edges.get(line["page"], (line["box"].x0, line["box"].x1))
+        edges[line["page"]] = min(left, line["box"].x0), max(right, line["box"].x1)
+    headings, last = [], None
+    for line in lines:
+        if line["size"] < minimum or len(line["title"]) > 150 or (line["margin"] and margins[line["title"]] > 1):
+            last = None
+            continue
+        left, right = edges[line["page"]]
+        if last and (last["page"], last["block"]) == (line["page"], line["block"]) and _goes_on(last, line, right - left):
+            headings[-1][3] = _joined(headings[-1][3], line["title"])
+        else:
+            headings.append([line["page"], line["box"].y0, line["box"].x0, line["title"], line["size"]])
+        last = line
+    outline, parents = [], []
+    for number, top, _, title, size in sorted(headings):
+        if title.isdecimal():
+            continue
+        # A smaller heading nests under the previous larger one, even when a level is skipped.
+        while parents and size >= parents[-1]:
+            parents.pop()
+        parents.append(size)
+        page = doc[number]
+        target = fitz.Point(0, max(0, top - 12))
+        # set_toc flips the y axis then rotates. Account for the crop origin and rotated sheets.
+        point = target * page.derotation_matrix
+        pdf_point = fitz.Point(point.x + page.cropbox.x0, page.mediabox.y1 - page.cropbox.y0 - point.y)
+        point = pdf_point * page.derotation_matrix
+        point.y = page.cropbox.height - point.y
+        outline.append([len(parents), title, number + 1, {"kind": fitz.LINK_GOTO, "to": point}])
+    return outline
+
+
+def _chapter_filename(index, digits, titles):
+    # Keep the original title in the manifest. The numeric prefix also disambiguates repeats.
+    title = titles[0] if titles else "Front matter"
+    title = unicodedata.normalize("NFC", title)
+    words = re.sub(r"[^\w -]+", " ", title).split()
+    label = " ".join(words).encode("utf-8")[:120].decode("utf-8", "ignore").strip()
+    return f"{index:0{digits}d} - {label or 'Chapter'}.pdf"
+
+
+def _chapter_ranges(doc, depth):
+    # Page numbers in the outline and the exported manifest are one-based.
+    starts = {1: []}
+    entries = []
+    for level, title, page, destination in doc.get_toc(simple=False):
+        if destination["kind"] != fitz.LINK_GOTO or not 1 <= page <= len(doc):
+            continue
+        entries.append((page, level, title))
+        if level <= depth:
+            starts.setdefault(page, []).append(title)
+    if len(starts) == 1:
+        raise ValueError("no chapter breaks after page one. Check the PDF bookmarks or increase depth")
+    pages = sorted(starts)
+    digits = max(4, len(str(len(pages))))
+    entries.sort(key=lambda item: item[0])
+    cursor = 0
+    for index, first in enumerate(pages, 1):
+        last = pages[index] - 1 if index < len(pages) else len(doc)
+        chapter = {"file": _chapter_filename(index, digits, starts[first]), "titles": starts[first],
+                   "first_page": first, "last_page": last}
+        # Promote children whose parent is outside this chapter to the nearest available level.
+        outline, parents = [], []
+        while cursor < len(entries) and entries[cursor][0] <= last:
+            page, level, title = entries[cursor]
+            while parents and parents[-1] >= level:
+                parents.pop()
+            parents.append(level)
+            outline.append([len(parents), title, page - first + 1])
+            cursor += 1
+        yield chapter, outline
+
+
+def pdf_split_bookmarks(inp, s, out_dir):
+    depth = s.get("depth", 1)
+    if type(depth) is not int or not 1 <= depth <= 10:
+        raise ValueError("depth must be a whole number from 1 to 10")
+    out = os.path.join(out_dir, "chapters.zip")
+    with fitz.open(inp) as doc, tempfile.TemporaryDirectory(dir=out_dir) as work:
+        _require_unlocked(doc)
+        if not doc.is_pdf:
+            raise ValueError("choose a PDF with chapter bookmarks")
+        _check_form(doc)
+        if doc.get_ocgs() or doc.is_form_pdf or _has_attachments(doc):
+            raise ValueError("export a flat PDF without layers, forms or attachments before splitting")
+        chapters = []
+        staged = os.path.join(work, "chapters.zip")
+        with zipfile.ZipFile(staged, "w") as archive:
+            for chapter, outline in _chapter_ranges(doc, depth):
+                with fitz.open() as part:
+                    _insert_pages(part, doc, chapter["first_page"] - 1, chapter["last_page"])
+                    if outline:
+                        part.set_toc(outline)
+                    path = os.path.join(work, "part.pdf")
+                    part.save(path, garbage=3, deflate=True, no_new_id=True)
+                entry = zipfile.ZipInfo(chapter["file"])
+                entry.file_size = os.path.getsize(path)
+                with open(path, "rb") as source, archive.open(entry, "w") as output:
+                    shutil.copyfileobj(source, output)
+                chapters.append(chapter)
+            manifest = json.dumps({"chapters": chapters}, indent=2, ensure_ascii=False)
+            archive.writestr(zipfile.ZipInfo("manifest.json"), manifest.encode("utf-8"))
+        os.replace(staged, out)
+        props = {"format": "zip", "count": len(chapters), "pages": len(doc), "bytes": os.path.getsize(out)}
+    return {"archive": {"path": out, "format": "zip", "props": props}}
+
+
+def pdf_bookmarks(inp, s, out_dir):
+    minimum = s.get("min_size", 0)
+    if type(minimum) not in (int, float) or not 0 <= minimum <= 200:
+        raise ValueError("min_size must be between 0 and 200 points")
+    out = os.path.join(out_dir, "bookmarked.pdf")
+    with fitz.open(inp) as doc:
+        _require_unlocked(doc)
+        if not doc.is_pdf:
+            raise ValueError("provide a PDF with selectable headings")
+        _check_form(doc)
+        if doc.get_toc():
+            raise ValueError("this PDF already has bookmarks. Use a copy without an outline")
+        outline = _heading_outline(doc, minimum)
+        if not outline:
+            raise ValueError("no headings found. Use a PDF with visible text or set min_size to the heading size in points")
+        doc.set_toc(outline)
+        doc.save(out, encryption=fitz.PDF_ENCRYPT_KEEP, no_new_id=True)
+        props = {"format": "pdf", "pages": len(doc), "bookmarks": len(outline), "bytes": os.path.getsize(out)}
+    return {"document": {"path": out, "format": "pdf", "props": props}}
+
+
 def pdf_fill_form(inp, s, out_dir, data):
-    answers = _answers(data)
+    out = os.path.join(out_dir, "document.pdf")
+    props = _fill_form(inp, s, out, _answers(data))
+    return {"document": {"path": out, "format": "pdf", "props": props}}
+
+
+def _fill_form(inp, s, out, answers, *, csv_values=False):
     with fitz.open(inp) as doc:
         _require_unlocked(doc)
         _check_form(doc)
@@ -893,7 +1731,7 @@ def pdf_fill_form(inp, s, out_dir, data):
             for field in page.widgets():
                 if field.field_type == fitz.PDF_WIDGET_TYPE_SIGNATURE:
                     if doc.xref_get_key(field.xref, "V")[0] != "null":
-                        raise ValueError("this PDF is signed, and filling it in would break the signature")
+                        raise ValueError("this PDF is signed, and editing it would break the signature")
                 elif field.field_type != fitz.PDF_WIDGET_TYPE_BUTTON:
                     if field.field_name in answers and field.field_type in choices:
                         _load_options(doc, page, field)
@@ -916,7 +1754,7 @@ def pdf_fill_form(inp, s, out_dir, data):
             if any(f.field_type != field.field_type for f in group):
                 raise ValueError(f"field {name!r} has copies of different types")
             if field.field_type in buttons:
-                value = _button_value(name, group, value)
+                value = _button_value(name, group, value, csv_values=csv_values)
                 same = all((_plain(f.field_value) == _state(f)) == (value == _state(f)) for f in group)
             elif field.field_type in choices:
                 rows, value = _choice_value(name, field, value)
@@ -965,21 +1803,180 @@ def pdf_fill_form(inp, s, out_dir, data):
                     doc.xref_set_key(owner, "I", f"[{rows[0]}]" if rows else "null")
                 else:
                     _draw_text(doc, field, value)
-        out = os.path.join(out_dir, "document.pdf")
         doc.save(out, garbage=3, deflate=True, encryption=fitz.PDF_ENCRYPT_KEEP, no_new_id=True)
         count = len(doc)
     props = {"format": "pdf", "pages": count, "filled": len(plan), "bytes": os.path.getsize(out)}
     if outdated:
         props["totals_not_updated"] = outdated
+    return props
+
+
+def _csv_rows(path):
+    """The rows of a CSV as Excel saves it: semicolons where the comma is the decimal mark, or tabs in UTF-16."""
+    with open(path, "rb") as f:
+        raw = f.read()
+    try:
+        text = raw.decode("utf-16" if raw[:2] in (b"\xff\xfe", b"\xfe\xff") else "utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("the CSV is not UTF-8, so its letters would be damaged. Save it as CSV UTF-8 and try again") from None
+
+    def read(separator):
+        return csv.reader(io.StringIO(text, newline=""), strict=True, delimiter=separator)
+
+    # A quoted semicolon or tab header can be invalid under the comma dialect.
+    for separator in ",;\t":
+        try:
+            header = next(read(separator), [])
+        except csv.Error:
+            continue
+        if len(header) > 1:
+            return read(separator)
+    return read(",")
+
+
+def pdf_mail_merge(inp, s, out_dir, data):
+    out = os.path.join(out_dir, "forms.zip")
+    with tempfile.TemporaryDirectory(dir=out_dir) as work:
+        rows = _csv_rows(data)
+        headers = next(rows, [])
+        if not headers or any(not name.strip() for name in headers):
+            raise ValueError("provide a CSV header with a PDF field name for each column")
+        if len(set(headers)) != len(headers):
+            raise ValueError("duplicate CSV headers would give one field multiple answers")
+        staged = os.path.join(work, "forms.zip")
+        pdf = os.path.join(work, "form.pdf")
+        count = 0
+        with zipfile.ZipFile(staged, "w") as archive:
+            while True:
+                line = rows.line_num + 1
+                try:
+                    row = next(rows, None)
+                    if row is None:
+                        break
+                    if not any(cell.strip() for cell in row):       # spreadsheets add rows of only commas at the end
+                        continue
+                    if len(row) != len(headers):
+                        raise ValueError(f"expected {len(headers)} columns, got {len(row)}")
+                    _fill_form(inp, s, pdf, dict(zip(headers, row)), csv_values=True)
+                except (csv.Error, ValueError) as exc:
+                    raise ValueError(f"CSV row {line}: {exc}") from exc
+                count += 1
+                with open(pdf, "rb") as filled, archive.open(f"{count:04d}.pdf", "w") as entry:
+                    shutil.copyfileobj(filled, entry)
+        if not count:
+            raise ValueError("CSV has no data rows")
+        os.replace(staged, out)
+    return {"archive": {"path": out, "format": "zip", "props": {"documents": count, "bytes": os.path.getsize(out)}}}
+
+
+def _compare_image(page, dpi, size):
+    # Render the displayed crop, including rotation, annotations and form values.
+    # Align the top left corners without stretching either page.
+    pix = page.get_pixmap(dpi=dpi, colorspace=fitz.csRGB, alpha=False, annots=True)
+    image = Image.frombytes("RGB", (pix.width, pix.height), pix.samples)
+    if image.size == size:
+        return image
+    padded = Image.new("RGB", size, "white")
+    padded.paste(image)
+    return padded
+
+
+def _highlight(before, after, tolerance):
+    # Compare all three channels so a colour change at equal brightness still shows.
+    red, green, blue = ImageChops.difference(before, after).split()
+    delta = ImageChops.lighter(ImageChops.lighter(red, green), blue)
+    changed = delta.point(lambda value: 255 if value > tolerance else 0)
+    if not changed.getbbox():
+        return after, False
+    old, new = before.convert("L"), after.convert("L")
+    # Keep the surrounding page readable. Blue marks lighter pixels (ink removed),
+    # orange marks darker pixels (ink added), and purple marks a change of colour.
+    result = ImageOps.colorize(new, "#777777", "#ffffff")
+    result.paste("#7629a5", mask=changed)
+    for lighter, darker, colour in ((new, old, "#005dc2"), (old, new, "#c54d00")):
+        mask = ImageChops.subtract(lighter, darker).point(lambda value: 255 if value > tolerance else 0)
+        result.paste(colour, mask=ImageChops.darker(mask, changed))
+    return result, True
+
+
+def _comparison_page(report, number, before, after, dpi, tolerance, changed_only):
+    boxes = [page.rect for page in (before, after) if page is not None]
+    width, height = max(box.width for box in boxes), max(box.height for box in boxes)
+    bounds = (fitz.Rect(0, 0, width, height) * fitz.Matrix(dpi / 72, dpi / 72)).irect
+    size = (bounds.width, bounds.height)
+    if min(size) < 1 or max(size) > 16000 or size[0] * size[1] > 16000000:
+        raise ValueError(f"page {number} is too large to compare at {dpi} dpi; lower the dpi")
+    if before is None or after is None:
+        status = "Added" if before is None else "Removed"
+        image = _compare_image(after if before is None else before, dpi, size)
+        legend = "Revised page" if before is None else "Original page"
+    else:
+        old = _compare_image(before, dpi, size)
+        new = _compare_image(after, dpi, size)
+        image, changed = _highlight(old, new, tolerance)
+        resized = before.rect != after.rect
+        if not changed and not resized and changed_only:
+            return False
+        status = "Changed" if changed or resized else "Unchanged"
+        legend = "Blue: lighter   Orange: darker   Purple: colour change" if changed else "No ink changes"
+        if resized:
+            legend += f"   |   Size: {before.rect.width:g} x {before.rect.height:g} to {after.rect.width:g} x {after.rect.height:g} pt"
+    page = report.new_page(width=max(560, width), height=height + 46)
+    page.insert_text((12, 17), f"Page {number} - {status}", fontname="hebo", fontsize=12)
+    page.insert_text((12, 34), legend, fontsize=9)
+    png = io.BytesIO()
+    image.save(png, format="PNG")
+    page.insert_image(fitz.Rect(0, 46, width, height + 46), stream=png.getvalue(), keep_proportion=False)
+    return status != "Unchanged"
+
+
+def pdf_compare(inp, s, out_dir, revised):
+    pages, dpi, tolerance = s.get("pages", "all"), s.get("dpi", 144), s.get("tolerance", 0)
+    if pages not in ("all", "changed"):
+        raise ValueError("pages must be all or changed")
+    for name, value, low, high in (("dpi", dpi, 72, 300), ("tolerance", tolerance, 0, 255)):
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError(f"{name} must be an integer from {low} to {high}")
+    out = os.path.join(out_dir, "comparison.pdf")
+    with fitz.open(inp) as original, fitz.open(revised) as updated, fitz.open() as report:
+        for doc in (original, updated):
+            _require_unlocked(doc)
+            if not doc.is_pdf or not len(doc):
+                raise ValueError("both inputs must be PDFs with at least one page")
+        count = max(len(original), len(updated))
+        changed = 0
+        for i in range(count):
+            before = original[i] if i < len(original) else None
+            after = updated[i] if i < len(updated) else None
+            changed += _comparison_page(report, i + 1, before, after, dpi, tolerance, pages == "changed")
+        if not len(report):
+            page = report.new_page(width=560, height=90)
+            subject = "1 page" if count == 1 else f"{count} pages"
+            page.insert_text((12, 30), f"No visual differences across {subject}.", fontsize=12)
+        props = {"format": "pdf", "pages": len(report), "compared_pages": count, "changed_pages": changed,
+                 "added_pages": max(0, len(updated) - len(original)),
+                 "removed_pages": max(0, len(original) - len(updated))}
+        report.save(out, deflate=True, garbage=3, no_new_id=True)
+    props["bytes"] = os.path.getsize(out)
     return {"document": {"path": out, "format": "pdf", "props": props}}
 
 
 HANDLERS = {
+    "image.convert.pdf": images_to_pdf,
     "image.layers.to-psd": layers_to_psd,
     "document.pdf.redact": pdf_redact,
     "document.pdf.fill-form": pdf_fill_form,
+    "document.pdf.mail-merge": pdf_mail_merge,
     "document.pdf.compress": pdf_compress,
+    "document.pdf.compare": pdf_compare,
+    "document.pdf.booklet": pdf_booklet,
+    "document.pdf.impose": pdf_impose,
+    "document.pdf.interleave": pdf_interleave,
+    "document.pdf.bookmarks": pdf_bookmarks,
+    "document.pdf.split-bookmarks": pdf_split_bookmarks,
+    "document.scan.cleanup": scan_cleanup,
     "vector.convert.to-svg": vector_to_svg,
+    "document.extract.attachments": extract_attachments,
 }
 
 
@@ -988,9 +1985,16 @@ def invoke(params):
     if cap not in HANDLERS:
         raise LookupError(cap)
     inputs = params["inputs"]
-    return {"outputs": HANDLERS[cap]((inputs.get("document") or next(iter(inputs.values())))["path"],
-                                     params.get("settings") or {}, params["output_dir"],
-                                     *([inputs["data"]["path"]] if "data" in inputs else []))}
+    args = [(inputs.get("document") or next(iter(inputs.values())))["path"],
+            params.get("settings") or {}, params["output_dir"]]
+    if cap in ("document.pdf.fill-form", "document.pdf.mail-merge"):
+        args.append(inputs["data"]["path"])
+    elif cap in ("document.pdf.compare", "document.pdf.interleave"):
+        port = "revised" if cap == "document.pdf.compare" else "backs"
+        if not inputs.get(port, {}).get("path"):
+            raise ValueError(f"supply a second PDF as {port}")
+        args.append(inputs[port]["path"])
+    return {"outputs": HANDLERS[cap](*args)}
 
 
 def describe(_params):
@@ -1022,7 +2026,15 @@ def main():
         except LookupError as exc:
             resp = _error(rid, "provider.unsupported", f"pymupdf does not implement {exc}", "check machine.yaml bindings")
         except Exception as exc:
-            resp = _error(rid, "provider.failed", f"{type(exc).__name__}: {exc}", "check that the input is a valid PDF")
+            fix = "check that the input is a valid PDF"
+            capability = (req.get("params") or {}).get("capability", "").split("@")[0]
+            if capability == "document.pdf.mail-merge":
+                fix = "check the fillable PDF and match the UTF-8 CSV headers and values to its fields"
+            elif capability == "document.extract.attachments":
+                fix = "use a PDF with files attached, each under its own plain file name"
+            elif (req.get("params") or {}).get("capability", "").split("@")[0] == "image.convert.pdf":
+                fix = "open the named picture in an image viewer, save it again as JPEG or PNG and retry"
+            resp = _error(rid, "provider.failed", f"{type(exc).__name__}: {exc}", fix)
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 

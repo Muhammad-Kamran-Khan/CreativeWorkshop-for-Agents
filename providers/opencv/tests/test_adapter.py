@@ -10,11 +10,15 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import cv2
+import numpy as np
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ADAPTER = os.path.join(os.path.dirname(HERE), "src", "adapter.py")
 FIXTURES = os.path.join(HERE, "..", "..", "..", "conformance", "fixtures")
 sys.path.insert(0, os.path.dirname(ADAPTER))
 import adapter  # noqa: E402
+import global_motion as motion  # noqa: E402
 
 SIZE = (1000, 1000)
 
@@ -30,6 +34,443 @@ def ask(path, **settings):
             return reply["error"]["data"]
         with open(reply["result"]["outputs"]["faces"]["path"], encoding="utf-8") as f:
             return json.load(f)
+
+
+class ReplaceSurface(unittest.TestCase):
+    """A sign whose wrong lettering keeps changing, on a wall seen by a moving camera, with someone walking past."""
+    SIZE, COUNT, FPS = (480, 270), 30, 15
+    PAPER, INK, COAT = (215, 228, 235), (40, 35, 30), (120, 70, 20)
+
+    @classmethod
+    def setUpClass(cls):
+        import cv2
+        import numpy as np
+        import surface
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.dir = tmp.name
+        random = np.random.default_rng(5)
+        width, height = cls.SIZE
+        bricks = random.integers(40, 170, (90, 150), np.uint8)
+        wall = cv2.cvtColor(cv2.resize(bricks, (900, 540), interpolation=cv2.INTER_CUBIC), cv2.COLOR_GRAY2BGR)
+        sign = np.float32([[330, 190], [570, 190], [570, 350], [330, 350]])
+        cls.truth, cls.people = [], []
+        silent = os.path.join(cls.dir, "silent.avi")
+        writer = cv2.VideoWriter(silent, cv2.VideoWriter_fourcc(*"FFV1"), cls.FPS, cls.SIZE)
+        for i in range(cls.COUNT):
+            u = i / (cls.COUNT - 1)
+            scene = wall.copy()
+            cv2.rectangle(scene, (324, 184), (576, 356), (20, 20, 20), -1)
+            scene[190:350, 330:570] = cls.PAPER
+            for row in range(3):
+                x, y = 350 + int(5 * np.sin(i * .9 + row)), 235 + row * 45 + int(4 * np.cos(i * .7 + row))
+                cv2.putText(scene, "WRNOG", (x, y), cv2.FONT_HERSHEY_SIMPLEX, 1.2, cls.INK, 4, cv2.LINE_AA)
+            seen = np.float32([[90 + 60 * u, 60 + 20 * u], [800 - 20 * u, 40 + 50 * u],
+                               [810 - 60 * u, 500 - 10 * u], [100 + 20 * u, 480 - 40 * u]])
+            camera = cv2.getPerspectiveTransform(seen, np.float32([[0, 0], [width, 0], [width, height], [0, height]]))
+            frame = cv2.warpPerspective(scene, camera, cls.SIZE, flags=cv2.INTER_AREA)
+            frame = np.clip(frame * (1 - 0.35 * u), 0, 255).astype(np.uint8)
+            person = np.zeros((height, width), np.uint8)
+            cv2.rectangle(person, (int(-60 + 560 * u), 90), (int(-10 + 560 * u), height), 1, -1)
+            frame[person > 0] = cls.COAT
+            writer.write(frame)
+            cls.truth.append(cv2.perspectiveTransform(sign[None], camera)[0])
+            cls.people.append(person > 0)
+        writer.release()
+        cls.video = os.path.join(cls.dir, "shot.mkv")
+        subprocess.run([surface.ffmpeg(), "-v", "error", "-i", silent, "-f", "lavfi", "-i", "sine=440:d=2", "-c:v", "copy",
+                        "-c:a", "aac", cls.video], check=True)
+        cls.silent = silent
+        cls.art = os.path.join(cls.dir, "art.png")
+        cv2.imwrite(cls.art, np.full((160, 240, 3), (60, 200, 60), np.uint8))
+
+    def run_on(self, video=None, frame=0, **settings):
+        out = tempfile.TemporaryDirectory()
+        self.addCleanup(out.cleanup)
+        settings = {"corners": " ".join(f"{x:.2f},{y:.2f}" for x, y in self.truth[frame]), "at": frame / self.FPS,
+                    "surroundings": 0.35, "match_light": True, "keep_in_front": True, **settings}
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "video.composite.replace-surface@1", "settings": settings, "output_dir": out.name,
+            "inputs": {"video": {"path": video or self.video}, "artwork": {"path": self.art}}}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, check=True).stdout)
+        if "error" in reply:
+            self.assertEqual(os.listdir(out.name), [])
+            return reply["error"]["data"], None
+        video = reply["result"]["outputs"]["video"]
+        import cv2
+        capture, frames = cv2.VideoCapture(video["path"]), []
+        while True:
+            ok, picture = capture.read()
+            if not ok:
+                break
+            frames.append(picture)
+        capture.release()
+        return video, frames
+
+    def test_artwork_covers_the_sign_and_stays_behind_people(self):
+        import cv2
+        import numpy as np
+        for marked in (0, 15):
+            video, frames = self.run_on(frame=marked)
+            self.assertEqual(len(frames), self.COUNT)
+            self.assertTrue(video["props"]["has_audio"])
+            for i, (frame, quad, person) in enumerate(zip(frames, self.truth, self.people)):
+                with self.subTest(marked=marked, frame=i):
+                    sign = np.zeros(person.shape, np.uint8)
+                    cv2.fillConvexPoly(sign, np.int32(np.rint(quad)), 1)
+                    core = cv2.erode(sign, np.ones((7, 7))) > 0
+                    clear = core & (cv2.dilate(person.astype(np.uint8), np.ones((9, 9))) == 0)
+                    walker = core & (cv2.erode(person.astype(np.uint8), np.ones((7, 7))) > 0)
+                    pixels = frame.astype(int)
+                    green = pixels[..., 1] - pixels[..., [0, 2]].max(2) > 40
+                    around = (cv2.dilate(sign, np.ones((11, 11))) == 0) & ~person
+                    if clear.sum() > 200:
+                        self.assertGreater(green[clear].mean(), 0.97)
+                    if walker.sum() > 200:
+                        self.assertLess(green[walker].mean(), 0.03)
+                    self.assertEqual(green[around].sum(), 0)
+
+    def test_light_follows_the_scene(self):
+        import numpy as np
+
+        def level(frame, quad):
+            x, y = np.rint(quad.mean(0)).astype(int)
+            return frame[y - 5:y + 5, x + 25:x + 35, 1].mean()
+
+        _, lit = self.run_on(frame=15)
+        _, flat = self.run_on(frame=15, match_light=False)
+        self.assertLess(level(lit[-1], self.truth[-1]) / level(lit[0], self.truth[0]), 0.8)
+        self.assertAlmostEqual(level(flat[-1], self.truth[-1]) / level(flat[0], self.truth[0]), 1, delta=0.05)
+
+    def test_lasting_shade_keeps_its_depth_and_tint(self):
+        import cv2
+        import numpy as np
+        import surface
+        view = np.full((180, 480, 3), (150, 180, 200), np.uint8)
+        view[:, 300:] = (108, 110, 108)                        # cool shade over the right side
+        cv2.putText(view, "WRNOG", (30, 100), cv2.FONT_HERSHEY_SIMPLEX, 1.5, (30, 30, 30), 4, cv2.LINE_AA)
+        still = surface.Surface([view] * 3).still
+        np.testing.assert_allclose(still[20:160, 20:260], 1, atol=0.04)
+        np.testing.assert_allclose(still[90, 420], np.divide((108, 110, 108), (150, 180, 200)), atol=0.04)
+
+    def test_a_person_half_past_the_edge_stays_in_front(self):
+        import numpy as np
+        import surface
+        paper = np.full((180, 480, 3), (150, 180, 200), np.uint8)
+        look = surface.Surface([paper] * 3)
+        leaving, inside = paper.copy(), paper.copy()
+        leaving[130:, 470:] = self.COAT
+        inside[100:, 440:470] = self.COAT
+        self.assertGreater(look.read(leaving)[1][140:, 472:].mean(), 0.95)
+        front = look.read(inside)[1]
+        self.assertGreater(front[110:, 445:465].mean(), 0.95)
+        self.assertEqual(front[110:, 474:].max(), 0)           # the sign is visible again between them and the edge
+
+    def test_the_rest_of_the_picture_keeps_its_colours(self):
+        import cv2
+        import numpy as np
+        source = cv2.VideoCapture(self.silent)
+        _, frames = self.run_on(self.silent)
+        for i, frame in enumerate(frames):
+            before = source.read()[1]
+            sign = np.zeros(before.shape[:2], np.uint8)
+            cv2.fillConvexPoly(sign, np.int32(np.rint(self.truth[i])), 1)
+            rest = cv2.dilate(sign, np.ones((11, 11))) == 0
+            self.assertLess(abs((frame.astype(float) - before)[rest].mean()), 0.7)
+        source.release()
+
+    def test_shares_and_silent_video(self):
+        shares = " ".join(f"{x / self.SIZE[0]:.5f},{y / self.SIZE[1]:.5f}" for x, y in self.truth[0])
+        video, frames = self.run_on(self.silent, corners=shares)
+        self.assertFalse(video["props"]["has_audio"])
+        self.assertEqual(len(frames), self.COUNT)
+
+    def test_truncated_shot_never_publishes_a_shorter_video(self):
+        import surface
+        path = os.path.join(self.dir, "truncated.mp4")
+        subprocess.run([surface.ffmpeg(), "-v", "error", "-i", self.silent, "-c:v", "libx264",
+                        "-g", "1", "-movflags", "+faststart", path], check=True)
+        os.truncate(path, os.path.getsize(path) // 2)
+        problem, _ = self.run_on(path)
+        self.assertEqual(problem["code"], "input.unreadable")
+
+    def test_mp4_cut_between_complete_frames_is_still_incomplete(self):
+        import surface
+        path = os.path.join(self.dir, "missing-packets.mp4")
+        subprocess.run([surface.ffmpeg(), "-v", "error", "-i", self.silent, "-frames:v", "8", "-c:v", "libx264",
+                        "-g", "1", "-movflags", "+faststart", path], check=True)
+        packets = subprocess.check_output([surface.ffmpeg(), "-v", "error", "-i", path, "-c:v", "copy",
+                                           "-f", "framecrc", "-"], text=True)
+        sizes = [int(line.split(",")[4]) for line in packets.splitlines() if not line.startswith("#")]
+        os.truncate(path, os.path.getsize(path) - sum(sizes[-4:]))
+        problem, _ = self.run_on(path)
+        self.assertEqual(problem.get("code"), "input.unreadable")
+
+    def test_tracking_failure_closes_frame_file_even_if_tracker_retains_it(self):
+        import surface
+        settings = {"corners": " ".join(f"{x},{y}" for x, y in self.truth[0]), "at": 0, "surroundings": 0.35}
+        with tempfile.TemporaryDirectory() as out:
+            # Retain the tracker's argument just as a traceback would. Windows
+            # cannot remove the temporary directory while the file is in use.
+            with patch.object(surface, "follow", side_effect=surface.Lost("cut")) as tracker:
+                with self.assertRaisesRegex(surface.Lost, "cut"):
+                    surface.replace(self.silent, self.art, settings, out)
+            frames = tracker.call_args.args[0]
+            self.assertTrue(frames.closed)
+            self.assertEqual(os.listdir(out), [])
+
+    def test_paint_failure_closes_encoder_and_preserves_previous_output(self):
+        import surface
+        settings = {"corners": " ".join(f"{x},{y}" for x, y in self.truth[0]),
+                    "at": 0, "surroundings": 0.35, "match_light": False, "keep_in_front": False}
+        with tempfile.TemporaryDirectory() as out:
+            previous = os.path.join(out, "video.mp4")
+            with open(previous, "wb") as f:
+                f.write(b"previous")
+            with patch.object(surface, "paint", side_effect=RuntimeError("paint failed")):
+                with self.assertRaisesRegex(RuntimeError, "paint failed"):
+                    surface.replace(self.silent, self.art, settings, out)
+            self.assertEqual(os.listdir(out), ["video.mp4"])
+            with open(previous, "rb") as f:
+                self.assertEqual(f.read(), b"previous")
+
+    def test_non_square_pixels_keep_their_shape_even_when_rotated(self):
+        import surface
+        wide = os.path.join(self.dir, "wide.mp4")
+        rotated = os.path.join(self.dir, "rotated.mp4")
+        subprocess.run([surface.ffmpeg(), "-v", "error", "-i", self.silent, "-frames:v", "4",
+                        "-vf", "setsar=4/3", "-c:v", "libx264", wide], check=True)
+        subprocess.run([surface.ffmpeg(), "-v", "error", "-display_rotation", "90", "-i", wide,
+                        "-c", "copy", rotated], check=True)
+        for path, size, sar in ((wide, self.SIZE, "4:3"), (rotated, self.SIZE[::-1], "3:4")):
+            with self.subTest(path=path):
+                result, frames = self.run_on(path, corners="0.3,0.3 0.7,0.3 0.7,0.7 0.3,0.7")
+                self.assertEqual(len(frames), 4)
+                self.assertEqual(frames[0].shape[:2], size[::-1])
+                info = subprocess.run([surface.ffmpeg(), "-hide_banner", "-i", result["path"]],
+                                      capture_output=True, text=True).stderr
+                self.assertIn("SAR " + sar, info)
+
+    def test_artwork_respects_jpeg_orientation(self):
+        import cv2
+        import numpy as np
+        import surface
+        artwork = np.zeros((20, 40, 3), np.uint8)
+        artwork[:, :20, 2] = 255
+        jpeg = cv2.imencode(".jpg", artwork)[1].tobytes()
+        # EXIF orientation 6 displays the red left half at the top.
+        exif = bytes.fromhex("ffe1 0022 457869660000 49492a00 08000000 0100 1201 0300 01000000 06000000 00000000")
+        path = os.path.join(self.dir, "upright.jpg")
+        with open(path, "wb") as f:
+            f.write(jpeg[:2] + exif + jpeg[2:])
+        upright = surface.artwork(path)
+        self.assertEqual(upright.shape, (40, 20, 4))
+        self.assertGreater(upright[5, 10, 2], 245)
+        self.assertLess(upright[35, 10, 2], 10)
+
+    def test_bad_requests_are_explained(self):
+        for settings in ({"corners": "0.1,0.1 0.9,0.1"}, {"corners": "0.1,0.1 0.1,0.9 0.9,0.9 0.9,0.1"},
+                         {"corners": "0.1,0.1 0.9,0.9 0.9,0.1 0.1,0.9"}, {"at": 9}):
+            with self.subTest(settings=settings):
+                self.assertEqual(self.run_on(**settings)[0]["code"], "input.invalid")
+
+    def test_a_cut_is_reported_with_its_time(self):
+        import cv2
+        import numpy as np
+        path = os.path.join(self.dir, "cut.avi")
+        writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"FFV1"), self.FPS, self.SIZE)
+        capture = cv2.VideoCapture(self.silent)
+        for i in range(20):
+            frame = capture.read()[1]
+            writer.write(frame if i < 10 else np.full_like(frame, 90))
+        capture.release()
+        writer.release()
+        problem, _ = self.run_on(path)
+        self.assertEqual(problem["code"], "input.unsuitable")
+        self.assertIn("0.67 s", problem["message"])
+
+
+class RemoveObject(unittest.TestCase):
+    """A walker in front of a detailed wall with lettering, seen by a moving camera, next to the same shot without them."""
+    SIZE, COUNT, FPS = (480, 270), 36, 15
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.dir = tmp.name
+        random = np.random.default_rng(7)
+        wall = cv2.resize(random.integers(60, 190, (34, 57, 3), np.uint8), (900, 540), interpolation=cv2.INTER_CUBIC)
+        cv2.rectangle(wall, (230, 150), (670, 330), (205, 215, 220), -1)
+        for row, text in enumerate(("OPEN DAILY", "FRESH BREAD")):
+            cv2.putText(wall, text, (250, 220 + 70 * row), cv2.FONT_HERSHEY_SIMPLEX, 1.8, (40, 30, 30), 4, cv2.LINE_AA)
+        cls.wall = wall
+
+    def shot(self, name, path=lambda u: 60 + 360 * u, other=None, codec="FFV1", shape=None):
+        """Writes the shot; returns its path, the frames without anyone, where they are, and a box at the start."""
+        width, height = self.SIZE
+        file = os.path.join(self.dir, name)
+        writer = cv2.VideoWriter(file, cv2.VideoWriter_fourcc(*codec), self.FPS, self.SIZE)
+        empty, where = [], []
+        for i in range(self.COUNT):
+            u = i / (self.COUNT - 1)
+            seen = np.float32([[120 + 60 * u, 60 + 10 * u], [760 + 40 * u, 60 + 10 * u],
+                               [760 + 40 * u, 420 + 10 * u], [120 + 60 * u, 420 + 10 * u]])
+            camera = cv2.getPerspectiveTransform(seen, np.float32([[0, 0], [width, 0], [width, height], [0, height]]))
+            frame = cv2.warpPerspective(self.wall, camera, self.SIZE, flags=cv2.INTER_AREA)
+            frame = np.clip(frame * (1 - 0.2 * u), 0, 255).astype(np.uint8)          # the light fades
+            empty.append(frame.copy())
+            person = np.zeros((height, width), np.uint8)
+            x = int(path(u))
+            cv2.circle(person, (x, 90), 13, 1, -1)
+            cv2.rectangle(person, (x - 17, 100), (x + 17, 190), 1, -1)
+            for side in (-1, 1):
+                foot = x + int(side * 16 * np.sin(i * 0.8))
+                cv2.line(person, (x, 185), (foot, 245), 1, 11)
+            frame[person > 0] = (110, 60, 25)
+            if other:
+                x = int(other(u))
+                cv2.rectangle(frame, (x - 16, 80), (x + 16, 245), (30, 30, 170), -1)
+            writer.write(frame)
+            where.append(person > 0)
+        writer.release()
+        x = path(0)
+        return file, empty, where, f"{x - 30},70 {x + 30},255"
+
+    def run_on(self, video, **settings):
+        out = tempfile.TemporaryDirectory()
+        self.addCleanup(out.cleanup)
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "video.restore.remove-object@1", "settings": {"at": 0, "margin": 0, **settings},
+            "output_dir": out.name, "inputs": {"video": {"path": video}}}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, check=True).stdout)
+        if "error" in reply:
+            self.assertEqual(os.listdir(out.name), [])
+            return reply["error"]["data"], []
+        self.assertEqual(os.listdir(out.name), ["video.mp4"])
+        result = reply["result"]["outputs"]["video"]
+        capture, frames = cv2.VideoCapture(result["path"]), []
+        while (read := capture.read())[0]:
+            frames.append(read[1])
+        capture.release()
+        return result, frames
+
+    def test_the_real_background_comes_back(self):
+        video, empty, where, box = self.shot("walk.avi")
+        result, frames = self.run_on(video, box=box)
+        self.assertNotIn("code", result)
+        self.assertEqual(len(frames), self.COUNT)
+        self.assertFalse(result["props"]["has_audio"])
+        source = cv2.VideoCapture(video)
+        for i, frame in enumerate(frames):
+            before = source.read()[1].astype(float)
+            with self.subTest(frame=i):
+                hole = where[i]
+                wrong = np.abs(frame.astype(float) - empty[i])[hole].mean()
+                self.assertLess(wrong, 9)
+                self.assertLess(wrong, 0.15 * np.abs(before - empty[i])[hole].mean())
+                rest = cv2.dilate(hole.astype(np.uint8), np.ones((61, 61))) == 0
+                self.assertLess(np.abs(frame.astype(float) - before)[rest].mean(), 4)
+        source.release()
+
+    def test_remove_uses_the_box_on_a_full_size_thumbnail(self):
+        import surface
+        source, empty, where, _ = self.shot("squeezed.avi")
+        video = os.path.join(self.dir, "wide.mkv")
+        still = os.path.join(self.dir, "still.png")
+        subprocess.run([surface.ffmpeg(), "-v", "error", "-i", source, "-vf", "setsar=2/1",
+                        "-c:v", "ffv1", video], check=True)
+        # Read the walker's box from a still rendered at the video's displayed width.
+        subprocess.run([surface.ffmpeg(), "-v", "error", "-i", video, "-vf", "scale=iw*sar:ih,setsar=1",
+                        "-frames:v", "1", still], check=True)
+        image = cv2.imread(still)
+        self.assertEqual(image.shape[:2], (270, 960))
+        y, x = np.nonzero(np.all(image == (110, 60, 25), axis=2))
+        box = f"{x.min() - 6},{y.min() - 5} {x.max() + 7},{y.max() + 6}"
+        result, frames = self.run_on(video, box=box)
+        self.assertNotIn("code", result)
+        self.assertEqual(len(frames), self.COUNT)
+        self.assertEqual(surface.Clip(result["path"]).sar, "2/1")
+        for i in (0, 18, 35):
+            self.assertLess(np.abs(frames[i].astype(float) - empty[i])[where[i]].mean(), 9)
+
+    def test_it_can_be_marked_in_any_frame_and_keeps_the_sound(self):
+        import surface
+        silent, empty, where, _ = self.shot("middle.avi")
+        video = os.path.join(self.dir, "middle.mkv")
+        subprocess.run([surface.ffmpeg(), "-v", "error", "-i", silent, "-f", "lavfi", "-i", "sine=440:d=2.4",
+                        "-c:v", "copy", "-c:a", "aac", video], check=True)
+        y, x = np.nonzero(where[18])
+        shares = f"{(x.min() - 5) / 480:.4f},{(y.min() - 5) / 270:.4f} {(x.max() + 5) / 480:.4f},{(y.max() + 5) / 270:.4f}"
+        result, frames = self.run_on(video, box=shares, at=18 / self.FPS)
+        self.assertNotIn("code", result)
+        self.assertTrue(result["props"]["has_audio"])
+        for i in (0, 18, 35):
+            self.assertLess(np.abs(frames[i].astype(float) - empty[i])[where[i]].mean(), 9)
+
+    def test_someone_else_in_the_shot_stays(self):
+        video, _, _, box = self.shot("two.avi", path=lambda u: 60 + 130 * u, other=lambda u: 300 + 130 * u)
+        _, frames = self.run_on(video, box=box)
+        for i, frame in enumerate(frames):
+            x = int(300 + 130 * i / (self.COUNT - 1))
+            blue, _, red = frame[100:230, x - 10:x + 10].reshape(-1, 3).mean(0)
+            self.assertGreater(red - blue, 90)
+
+    def test_a_lone_walker_can_enter_and_leave_the_frame(self):
+        video, empty, where, _ = self.shot("across-frame.avi", path=lambda u: -26 + 550 * u)
+        y, x = np.nonzero(where[18])
+        box = f"{x.min() - 10},{y.min() - 7} {x.max() + 11},{y.max() + 8}"
+        result, frames = self.run_on(video, box=box, at=18 / self.FPS)
+        self.assertNotIn("code", result)
+        self.assertEqual(len(frames), self.COUNT)
+        for i in (3, 9, 18, 29, 32):
+            with self.subTest(frame=i):
+                self.assertLess(np.abs(frames[i].astype(float) - empty[i])[where[i]].mean(), 12)
+
+    def test_crossing_someone_else_is_refused(self):
+        video, _, _, box = self.shot("cross.avi", other=lambda u: 420 - 360 * u)
+        problem, _ = self.run_on(video, box=box)
+        self.assertEqual(problem.get("code"), "input.unsuitable")
+        self.assertIn("something else that moves", problem["message"])
+
+    def test_standing_still_is_refused_instead_of_guessed(self):
+        # with the camera, so that the wall behind is never seen
+        video, _, _, box = self.shot("still.avi", path=lambda u: 240 - 45 * u)
+        problem, _ = self.run_on(video, box=box)
+        self.assertEqual(problem.get("code"), "input.unsuitable")
+
+    def test_an_empty_box_and_bad_requests_are_explained(self):
+        video, _, _, box = self.shot("bad.avi")
+        self.assertEqual(self.run_on(video, box="400,20 470,120")[0]["code"], "input.unsuitable")
+        for settings in ({"box": "0.1,0.1"}, {"box": "5000,5000 6000,6000"}, {"box": box, "at": 9}):
+            with self.subTest(settings=settings):
+                self.assertEqual(self.run_on(video, **settings)[0]["code"], "input.invalid")
+
+    def test_a_shot_that_is_cut_short_is_never_published(self):
+        import surface
+        video, _, _, box = self.shot("whole.avi")
+        for ending, options in ((".mkv", []), (".mp4", ["-movflags", "+faststart"])):
+            with self.subTest(ending=ending):
+                path = os.path.join(self.dir, "short" + ending)
+                subprocess.run([surface.ffmpeg(), "-v", "error", "-i", video, "-g", "1", *options, path], check=True)
+                os.truncate(path, os.path.getsize(path) // 2)
+                self.assertEqual(self.run_on(path, box=box)[0]["code"], "input.unreadable")
+
+    def test_a_cut_is_reported_with_its_time(self):
+        source, _, _, box = self.shot("before-cut.avi")
+        path = os.path.join(self.dir, "cut.avi")
+        writer = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"FFV1"), self.FPS, self.SIZE)
+        capture = cv2.VideoCapture(source)
+        for i in range(20):
+            frame = capture.read()[1]
+            writer.write(frame if i < 10 else np.full_like(frame, 90))
+        capture.release()
+        writer.release()
+        problem, _ = self.run_on(path, box=box)
+        self.assertEqual(problem["code"], "input.unsuitable")
+        self.assertIn("0.67 s", problem["message"])
 
 
 class Blocking(unittest.TestCase):
@@ -190,6 +631,255 @@ class Joining(unittest.TestCase):
         face = (0.4, 0.4, 0.08, 0.1)
         seen = [(n / 8, [face] if not 5 < n < 10 else []) for n in range(20)] + [(2.5, [face, (0.9, 0.9, 0.02, 0.03)])]
         self.assertEqual(len(adapter.join(seen, SIZE)), 1)
+
+
+class MotionTests(unittest.TestCase):
+    def setUp(self):
+        self.rng = np.random.default_rng(42)
+        self.wall = self.rng.integers(10, 230, (240, 320), np.uint8)
+
+    def test_translation_in_picture_fractions(self):
+        result = motion.measure(self.wall, np.roll(self.wall, (-4, 8), axis=(0, 1)))
+        self.assertAlmostEqual(result["dx"], 8/320, delta=.002)
+        self.assertAlmostEqual(result["dy"], -4/240, delta=.002)
+        self.assertAlmostEqual(result["scale"], 1, delta=.002)
+
+    def test_scale_and_clockwise_rotation_about_picture_center(self):
+        wall = cv2.GaussianBlur(self.wall, (5, 5), 1)
+        transform = cv2.getRotationMatrix2D((159.5, 119.5), -2, 1.03)
+        result = motion.measure(wall, cv2.warpAffine(wall, transform, (320, 240)))
+        self.assertAlmostEqual(result["clockwise_degrees"], 2, delta=.15)
+        self.assertAlmostEqual(result["scale"], 1.03, delta=.003)
+        self.assertAlmostEqual(result["dx"], 0, delta=.002)
+
+    def test_foreground_motion_on_stationary_background(self):
+        a, b = self.wall.copy(), self.wall.copy()
+        actor = self.rng.integers(0, 255, (100, 70), np.uint8)
+        a[75:175, 70:140] = actor
+        b[75:175, 90:160] = actor
+        result = motion.measure(a, b)
+        self.assertAlmostEqual(result["dx"], 0, delta=.002)
+        self.assertGreater(result["coverage"], .5)
+
+    def test_unknown_for_blank_frames_cuts_and_isolated_motion(self):
+        blank = np.zeros_like(self.wall)
+        self.assertEqual(motion.measure(blank, blank)["unknown"], "too_few_details")
+        self.assertIn("unknown", motion.measure(self.wall, self.rng.integers(0, 255, self.wall.shape, np.uint8)))
+        blank[80:160, 120:200] = self.wall[80:160, 120:200]
+        self.assertEqual(motion.measure(blank, np.roll(blank, 2, axis=1))["unknown"], "localized_tracks")
+
+    def test_provider_samples_timestamps_and_resumes_after_a_gap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "motion.avi")
+            writer = cv2.VideoWriter(src, cv2.VideoWriter_fourcc(*"MJPG"), 10, (320, 240))
+            self.assertTrue(writer.isOpened())
+            for i in range(11):
+                frame = np.zeros_like(self.wall) if i == 4 else np.roll(self.wall, i, axis=1)
+                writer.write(cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR))
+            writer.release()
+            request = {"jsonrpc":"2.0", "id":1, "method":"invoke", "params":{
+                "capability":"video.analyze.global-motion@1", "inputs":{"video":{"path":src}},
+                "settings":{"rate":5}, "output_dir":tmp}}
+            reply = json.loads(subprocess.check_output([sys.executable, "-I", ADAPTER],
+                                                       text=True, input=json.dumps(request)+"\n"))
+            self.assertIn("result", reply, reply)
+            with open(reply["result"]["outputs"]["motion"]["path"], encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(data["measured"], 3)
+            self.assertEqual([p["to"] for p in data["intervals"]], [.2, .4, .6, .8, 1])
+            self.assertIn("unknown", data["intervals"][2])
+            self.assertAlmostEqual(data["intervals"][3]["dx"], 2/320, delta=.002)
+
+
+class Panorama(unittest.TestCase):
+    """A wall of shapes, photographed by a camera that turns on one spot."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.dir, random = tmp.name, np.random.default_rng(3)
+        cls.scene = cv2.resize(random.integers(60, 200, (30, 80, 3), np.uint8), (2400, 900), interpolation=cv2.INTER_CUBIC)
+        for x, y, size, *color in random.integers(0, (2400, 900, 40, 255, 255, 255), (900, 6)).tolist():
+            cv2.rectangle(cls.scene, (x, y), (x + size + 6, y + size // 2 + 6), color, -1)
+        cls.left, cls.middle, cls.right = (cls.view(angle, f"view{angle}.png") for angle in (-28, 0, 28))
+        cls.other = cls.save("other.png", random.integers(0, 255, (300, 400, 3), np.uint8))
+
+    @classmethod
+    def save(cls, name, picture):
+        path = os.path.join(cls.dir, name)
+        cv2.imwrite(path, picture)
+        return path
+
+    @classmethod
+    def view(cls, degrees, name):
+        cos, sin = np.cos(np.radians(degrees)), np.sin(np.radians(degrees))
+        lens = np.array([[350, 0, 200], [0, 350, 150], [0, 0, 1.0]])
+        wall = np.array([[600, 0, 1200], [0, 600, 450], [0, 0, 1.0]])
+        turn = np.array([[cos, 0, sin], [0, 1, 0], [-sin, 0, cos]])
+        return cls.save(name, cv2.warpPerspective(cls.scene, lens @ np.linalg.inv(turn) @ np.linalg.inv(wall),
+                                                  (400, 300), flags=cv2.INTER_AREA))
+
+    def call(self, capability, path, settings=None, **others):
+        out = tempfile.mkdtemp(dir=self.dir)
+        inputs = {"image": {"path": path}, **{name: {"path": other} for name, other in others.items()}}
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": capability, "inputs": inputs, "settings": settings or {}, "output_dir": out}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+        return reply["result"]["outputs"] if "result" in reply else reply["error"]["data"]
+
+    def join(self, path, following, *more, **settings):
+        return self.call("image.composite.panorama@1", path, {"extra_images": ",".join(more), **settings},
+                         following=following)
+
+    def test_photos_in_any_order_become_one_wide_picture(self):
+        for order in ((self.left, self.middle, self.right), (self.right, self.left, self.middle)):
+            image = self.join(*order)["image"]
+            self.assertGreater(image["props"]["width"], 680)
+            self.assertEqual(cv2.imread(image["path"]).shape[:2], (image["props"]["height"], image["props"]["width"]))
+
+    def test_the_same_photos_give_the_same_file(self):
+        first, second = (self.join(self.left, self.middle)["image"]["path"] for _ in range(2))
+        with open(first, "rb") as one, open(second, "rb") as two:
+            self.assertEqual(one.read(), two.read())
+
+    def test_edges(self):
+        kept = cv2.imread(self.join(self.left, self.middle, self.right, edges="transparent")["image"]["path"], -1)
+        self.assertEqual(kept.shape[2], 4)
+        self.assertTrue(0 < (kept[..., 3] == 0).mean() < 0.3)
+        cut = cv2.imread(self.join(self.left, self.middle, self.right)["image"]["path"])
+        self.assertLess(cut.shape[0], kept.shape[0])
+        self.assertGreater(cut.max(axis=2)[[0, -1]].min(), 5)        # no empty corner is left
+
+    def test_a_flat_poster_scanned_in_parts(self):
+        parts = [self.save(f"part{x}.png", self.scene[100:700, x:x + 600]) for x in (0, 350)]
+        image = self.join(*parts, kind="flat", edges="black")["image"]
+        self.assertAlmostEqual(image["props"]["width"], 950, delta=12)
+
+    def test_a_photo_of_something_else_is_named_instead_of_dropped(self):
+        self.assertIn("other.png", self.join(self.left, self.middle, self.other)["message"])
+        self.assertIn("do not share enough", self.join(self.left, self.other)["message"])
+
+    def test_crop_keeps_a_one_pixel_strip(self):
+        import panorama
+        picture = np.ones((4, 1400, 3), np.uint8)
+        mask = np.ones((4, 1400), bool)
+        mask[:, 0] = False
+        self.assertEqual(panorama._crop(picture, mask).shape, (4, 1399, 3))
+
+    def test_no_overlap_names_both_inputs(self):
+        message = self.join(self.left, self.other)["message"]
+        for path in (self.left, self.other):
+            self.assertIn(os.path.basename(path), message)
+
+    def test_a_missing_photo_is_named(self):
+        reply = self.join(self.left, self.middle, os.path.join(self.dir, "gone.png"))
+        self.assertEqual(reply["code"], "input.unreadable")
+        self.assertIn("gone.png", reply["message"])
+
+    def test_a_comma_in_a_file_name(self):
+        path = self.save("right, evening.png", cv2.imread(self.right))
+        self.assertEqual(self.join(self.left, self.middle, path)["image"]["props"]["photos"], 3)
+
+    def test_the_colour_profile_stays(self):
+        import photos
+        icc = b"\0" * 16 + b"RGB " + b"\0" * 108
+        tagged = []
+        for path in (self.left, self.middle):
+            tagged.append(path[:-4] + "-icc.png")
+            photos.write(tagged[-1], cv2.imread(path), icc)
+        with open(self.join(*tagged)["image"]["path"], "rb") as f:
+            self.assertEqual(photos.profile(f.read()), icc)
+
+
+class MergeExposures(unittest.TestCase):
+    """A room and a window: the left half is far darker than the right, so no single photo shows both."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.dir, random = tmp.name, np.random.default_rng(3)
+        scene = cv2.resize(random.integers(60, 200, (20, 30, 3), np.uint8), (900, 600), interpolation=cv2.INTER_CUBIC)
+        for x, y, size, *color in random.integers((0, 0, 8, 20, 20, 20), (900, 600, 45, 235, 235, 235), (400, 6)).tolist():
+            cv2.rectangle(scene, (x, y), (x + size, y + size // 2 + 5), color, -1)
+        cls.light = (scene / 255.0) * np.where(np.arange(900) < 450, 0.06, 4.0)[None, :, None]
+        cls.dark, cls.normal, cls.bright = cls.shot(0.25, "dark.png"), cls.shot(2, "normal.png"), cls.shot(14, "bright.png")
+
+    @classmethod
+    def shot(cls, exposure, name, turn=0.0, x=0, y=0):
+        picture = (np.clip(cls.light * exposure, 0, 1) ** (1 / 2.2) * 255).astype(np.uint8)
+        move = cv2.getRotationMatrix2D((450, 300), turn, 1)
+        move[:, 2] += x, y
+        path = os.path.join(cls.dir, name)
+        cv2.imwrite(path, cv2.warpAffine(picture, move, (900, 600), flags=cv2.INTER_CUBIC)[50:550, 50:850])
+        return path
+
+    def call(self, capability, path, settings=None, **others):
+        out = tempfile.mkdtemp(dir=self.dir)
+        inputs = {"image": {"path": path}, **{name: {"path": other} for name, other in others.items()}}
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": capability, "inputs": inputs, "settings": settings or {}, "output_dir": out}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+        return reply["result"]["outputs"] if "result" in reply else reply["error"]["data"]
+
+    def merge(self, path, following, *more, **settings):
+        return self.call("image.composite.merge-exposures@1", path, {"extra_images": ",".join(more), **settings},
+                         following=following)
+
+    @staticmethod
+    def detail(path):
+        """How much there is to see in the dark room and in the bright window."""
+        picture = cv2.imread(path)
+        third = picture.shape[1] // 3
+        return picture[:, :third].std(), picture[:, -third:].std()
+
+    def test_both_the_room_and_the_window_show(self):
+        image = self.merge(self.dark, self.normal, self.bright)["image"]
+        self.assertGreaterEqual(image["props"]["width"], 795)        # photos from a tripod lose next to nothing
+        steady = self.merge(self.dark, self.normal, self.bright, align=False)["image"]["props"]
+        self.assertEqual((steady["width"], steady["height"]), (800, 500))
+        self.assertGreater(min(self.detail(image["path"])), 18)
+        for path in (self.dark, self.normal, self.bright):
+            self.assertLess(min(self.detail(path)), 15)
+
+    def test_photos_taken_by_hand_are_lined_up(self):
+        shaken = (self.shot(0.25, "dark2.png", 0.6, 9, -6), self.normal, self.shot(14, "bright2.png", -0.5, -12, 5))
+        image = self.merge(*shaken)["image"]
+        self.assertTrue(750 < image["props"]["width"] < 800)         # the edges they do not share are gone
+
+        def closeness(path):
+            """How well the result matches the steady one, at the best offset."""
+            steady = cv2.imread(self.merge(self.dark, self.normal, self.bright)["image"]["path"])
+            return cv2.matchTemplate(steady, cv2.imread(path)[60:-60, 60:-60], cv2.TM_CCOEFF_NORMED).max()
+
+        self.assertGreater(closeness(image["path"]), 0.98)
+        self.assertLess(closeness(self.merge(*shaken, align=False)["image"]["path"]), 0.97)
+
+    def test_the_same_photos_give_the_same_file(self):
+        first, second = (self.merge(self.dark, self.normal, self.bright)["image"]["path"] for _ in range(2))
+        with open(first, "rb") as one, open(second, "rb") as two:
+            self.assertEqual(one.read(), two.read())
+
+    def test_photos_that_cannot_be_merged_are_refused(self):
+        small = os.path.join(self.dir, "small.png")
+        cv2.imwrite(small, cv2.imread(self.normal)[:200, :300])
+        self.assertIn("300x200", self.merge(self.dark, small)["message"])
+        missing = self.merge(self.dark, self.normal, os.path.join(self.dir, "gone.png"))
+        self.assertEqual(missing["code"], "input.unreadable")
+
+    def test_the_colour_profile_stays(self):
+        import photos
+        icc = b"\0" * 16 + b"RGB " + b"\0" * 108
+        tagged = []
+        for path in (self.dark, self.bright):
+            tagged.append(path[:-4] + "-icc.png")
+            photos.write(tagged[-1], cv2.imread(path), icc)
+        self.assertIn("same colour profile", self.merge(tagged[0], self.bright)["message"])
+        with open(self.merge(*tagged)["image"]["path"], "rb") as f:
+            self.assertEqual(photos.profile(f.read()), icc)
 
 
 if __name__ == "__main__":

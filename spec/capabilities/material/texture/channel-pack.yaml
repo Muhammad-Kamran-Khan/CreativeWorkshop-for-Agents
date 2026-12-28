@@ -1,0 +1,11 @@
+capability: material.texture.channel-pack
+version: 1.0.0
+summary: Pack grayscale maps into the red, green, blue and optional alpha channels of one texture.
+inputs:
+  red:   { type: Image, primary: true, description: "map for the red channel, such as occlusion" }
+  green: { type: Image, description: "map for the green channel, such as roughness; same size as the red map" }
+  blue:  { type: Image, description: "map for the blue channel, such as metallic; same size as the red map" }
+  alpha: { type: Image, optional: true, description: "map for the alpha channel, such as height; same size as the red map" }
+outputs:
+  image: { type: Image, primary: true, description: "one texture with a map in each channel, at the size of the maps" }
+deterministic: true

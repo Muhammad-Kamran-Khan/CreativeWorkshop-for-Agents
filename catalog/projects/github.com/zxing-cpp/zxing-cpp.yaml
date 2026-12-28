@@ -1,0 +1,20 @@
+source: github.com/zxing-cpp/zxing-cpp
+name: ZXing-C++
+discovered: '2026-12-28'
+via:
+- research:image
+language: C++
+license: Apache-2.0
+forms:
+- library
+integration: library
+install: pip install zxing-cpp
+activity:
+  stars: 2170
+  last_push: '2026-12-28'
+  latest_release: 3.2.3 (PyPI)
+  archived: false
+status: integrated
+selected_for:
+- image.analyze.codes
+notes: 'image: Reads QR, Micro QR, Data Matrix, Aztec, PDF417 and the common line barcodes in one small wheel, without models.'

@@ -1,0 +1,16 @@
+capability: vector.convert.dxf
+version: 1.0.0
+summary: Convert an SVG to a DXF for a laser cutter, CNC router, vinyl cutter or CAD program, at its real size.
+inputs:
+  vector: { type: Vector, primary: true }
+outputs:
+  drawing: { type: Drawing, primary: true, description: "a DXF with one layer per colour or group, inner cuts before outer ones" }
+settings:
+  cut:      { type: string, enum: [along-lines, around-shapes], default: along-lines, description: "along-lines follows the edge of every filled shape and the middle of every line, for a drawing made for cutting. around-shapes cuts out what the picture shows, for a logo or lettering: overlapping shapes are joined, lines keep their thickness and pure white counts as empty in a multicolour design" }
+  width:    { type: number, minimum: 0, maximum: 100000, default: 0, description: "width of the artwork in millimetres; 0 keeps the size written in the SVG" }
+  kerf:     { type: number, minimum: 0, maximum: 50, default: 0, description: "width of the material the laser or tool burns away, in millimetres. Outer cuts move out and holes move in by half of it, so parts come out at their drawn size" }
+  layers:   { type: string, enum: [color, group, single], default: color, description: "one layer per colour, one per named group (layer) of the design app, or everything on one layer" }
+  curves:   { type: string, enum: [arcs, lines], default: arcs, description: "arcs gives smooth curves in few pieces; lines uses short straight pieces for programs that cannot read arcs" }
+  accuracy: { type: number, minimum: 0.001, maximum: 1, default: 0.02, description: "how far a cut may stray from the drawing, in millimetres" }
+  units:    { type: string, enum: [mm, inch], default: mm, description: "unit of the numbers in the DXF; the settings here are always in millimetres" }
+deterministic: true

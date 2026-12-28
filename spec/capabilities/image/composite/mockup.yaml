@@ -1,0 +1,30 @@
+capability: image.composite.mockup
+version: 1.0.0
+summary: Put a design, logo or label on a product photo (mockup), following its angle, roundness, light and shadows.
+inputs:
+  image: { type: Image, primary: true, description: "photo of the product with an empty area for the design" }
+  artwork: { type: Image, description: "stretched over the marked area, so give it the same proportions; transparent parts show the product" }
+outputs:
+  image: { type: Image, primary: true, description: "the photo at its own size with the design on the product" }
+settings:
+  corners:
+    type: string
+    default: "0.3,0.3 0.7,0.3 0.7,0.7 0.3,0.7"
+    description: "x,y of the area's top left, top right, bottom right and bottom left corners in the photo, as shares of the picture (0 to 1) or in pixels. For a mug, bottle or can, give six points clockwise: top left, top middle, top right, bottom right, bottom middle, bottom left"
+  wrap:
+    type: integer
+    minimum: 10
+    maximum: 170
+    default: 100
+    description: "how far the design goes around a round product, in degrees; only used with six points"
+  match_light:
+    type: boolean
+    default: true
+    description: "give the design the light and shadows of the product; turn off for a glowing screen"
+  brightness:
+    type: number
+    minimum: 0.2
+    maximum: 3
+    default: 1
+    description: "make the design lighter (above 1) or darker (below 1) if it doesn't suit the photo; only used with match_light"
+deterministic: true

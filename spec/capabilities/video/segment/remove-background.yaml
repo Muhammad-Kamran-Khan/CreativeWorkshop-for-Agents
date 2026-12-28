@@ -1,0 +1,12 @@
+capability: video.segment.remove-background
+version: 1.0.0
+summary: Cut people out of a video without a green screen, onto a transparent background, a plain colour or your own picture.
+inputs:
+  video:   { type: Video, primary: true, description: "people only, not products or animals; up to 5 minutes" }
+  picture: { type: Image, optional: true, description: "put behind the people; it is scaled and cropped to fill the frame" }
+outputs:
+  video: { type: Video, primary: true, description: "the same length with its sound" }
+settings:
+  color:       { type: string, default: "", description: "plain background as hex, such as #00B140 (empty keeps it transparent)" }
+  transparent: { type: string, enum: [webm, mov], default: webm, description: "file for a transparent result: webm for websites, mov (large) for video editors" }
+deterministic: true

@@ -1,0 +1,21 @@
+capability: video.timeline.split-scenes
+version: 1.0.0
+summary: Split a video at abrupt scene changes and bundle the numbered MP4 clips with their cut times in a ZIP.
+inputs:
+  video: { type: Video, primary: true }
+outputs:
+  archive: { type: Archive, primary: true, description: "Clips in playback order and manifest.json with filenames, cut times and video duration in seconds" }
+settings:
+  threshold:
+    type: number
+    minimum: 1
+    maximum: 100
+    default: 10
+    description: Raise the visual change threshold to detect fewer cuts.
+  min_seconds:
+    type: number
+    minimum: 0
+    maximum: 3600
+    default: 0
+    description: Skip cuts that would make a clip shorter than this many seconds. Zero keeps every detected cut.
+deterministic: true

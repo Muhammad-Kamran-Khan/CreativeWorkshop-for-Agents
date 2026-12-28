@@ -1,0 +1,9 @@
+capability: image.analyze.codes
+version: 1.0.0
+summary: Read the QR codes and barcodes in a photo, scan or screenshot.
+inputs:
+  image: { type: Image, primary: true, description: "one picture with any number of codes, at any angle, also white on black" }
+outputs:
+  codes: { type: Data, primary: true, description: "for every code its type, its text and its corners in pixels; count is 0 when there is none" }
+settings: {}
+deterministic: true

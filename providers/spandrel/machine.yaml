@@ -1,0 +1,31 @@
+machine: spandrel
+kind: provider
+implements: provider-protocol@1
+summary: Spandrel runs image-to-image AI models on the CPU; here Real-ESRGAN x4plus upscales pictures 2 to 4 times. A download of about 300 MB.
+
+upstream:
+  repo: https://github.com/chaiNNer-org/spandrel
+  version: "0.4.2"
+  license: MIT
+  forms: [library]
+integration: library
+
+runtime:
+  type: venv
+  python: "3.12"
+  requirements: requirements.txt
+  network: none
+  files:
+    - path: model/RealESRGAN_x4plus.safetensors
+      url: https://huggingface.co/Comfy-Org/Real-ESRGAN/resolve/5fd49b7b278836f48af63ecd314d0f98ab336105/RealESRGAN_x4plus.safetensors
+      sha256: 37f9a931c215f040aa6d50f711f2cb115f713c46df1d0d6469a8bd7bfe9a60bb
+entry: src/adapter.py
+fusable: false
+
+bindings:
+  - image.enhance.upscale@1
+
+version: 0.1.0
+status: experimental
+license: Apache-2.0
+maintainers: []

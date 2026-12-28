@@ -1,4 +1,5 @@
 """Provider tests for trimesh adapter."""
+import io
 import json
 import os
 import shutil
@@ -7,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 
 import numpy as np
 import trimesh
@@ -102,6 +104,80 @@ class TrimeshTests(unittest.TestCase):
                     self.assertEqual((mesh["props"]["faces"], mesh["props"]["watertight"]), (36, True))
                     self.assertEqual(self.looks(mesh["path"]), {(255, 0, 0), (0, 0, 255), (0, 255, 0)})
 
+    def moved_alone(self, mesh):
+        """A result on its own in another folder, as people get it."""
+        path = os.path.join(tempfile.mkdtemp(dir=self.tmp), os.path.basename(mesh["path"]))
+        shutil.copyfile(mesh["path"], path)
+        return path
+
+    def corner_colors(self, path):
+        """Read an OBJ line by line: trimesh skips the colours of corners that also have texture coordinates."""
+        if path.endswith(".ply"):
+            return self.looks(path)
+        with open(path, encoding="utf-8") as f:
+            return {tuple(round(float(v) * 255) for v in line.split()[4:]) for line in f if line.startswith("v ")}
+
+    def with_material(self, name, **material):
+        box = trimesh.creation.box()
+        box.visual = trimesh.visual.TextureVisuals(uv=np.full((len(box.vertices), 2), 0.5),
+                                                   material=trimesh.visual.material.PBRMaterial(**material))
+        path = os.path.join(self.tmp, f"{name}.glb")
+        box.export(path)
+        return path
+
+    def test_obj_and_ply_show_the_colours_of_materials_by_themselves(self):
+        red = Image.new("RGB", (8, 8), (255, 0, 0))
+        for name, path, color in (("picture", self.textured(), (255, 0, 0)),
+                                  ("plain", self.with_material("plain", baseColorFactor=[0, 128, 255, 255]), (0, 128, 255)),
+                                  ("tinted picture", self.with_material("tinted", baseColorTexture=red, baseColorFactor=[102, 255, 255, 255]), (102, 0, 0))):
+            for cap in ("3d.format.convert@1", "3d.mesh.transform@1", "3d.mesh.repair@1"):
+                for fmt in ("obj", "ply"):
+                    with self.subTest(name, capability=cap, format=fmt):
+                        mesh = self.invoke(cap, {"format": fmt}, path)["result"]["outputs"]["mesh"]
+                        self.assertEqual(os.listdir(os.path.dirname(mesh["path"])), [f"mesh.{fmt}"])
+                        self.assertEqual(self.corner_colors(self.moved_alone(mesh)), {color})
+
+    def test_obj_texture_respects_explicit_diffuse_tint(self):
+        path = os.path.join(self.tmp, "tinted.obj")
+        Image.new("RGB", (4, 4), (255, 0, 0)).save(os.path.join(self.tmp, "tile.png"))
+        with open(os.path.join(self.tmp, "tile.mtl"), "w") as f:
+            f.write("newmtl tile\nKd 0.4 0.4 0.4\nmap_Kd tile.png\n")
+        with open(path, "w") as f:
+            f.write("mtllib tile.mtl\nusemtl tile\nv 0 0 0\nv 1 0 0\nv 0 1 0\n"
+                    "vt 0 0\nvt 1 0\nvt 0 1\nf 1/1 2/2 3/3\n")
+        mesh = self.invoke("3d.format.convert@1", {"format": "ply"}, path)["result"]["outputs"]["mesh"]
+        self.assertEqual(self.corner_colors(mesh["path"]), {(102, 0, 0)})
+
+    def test_obj_keeps_texture_coordinates_and_names_no_missing_file(self):
+        mesh = self.invoke("3d.format.convert@1", {"format": "obj"}, self.textured())["result"]["outputs"]["mesh"]
+        with open(mesh["path"], encoding="utf-8") as f:
+            lines = f.read().splitlines()
+        self.assertEqual(sum(line.startswith("vt ") for line in lines), 36)
+        self.assertEqual([line for line in lines if line.startswith(("mtllib", "usemtl"))], [])
+
+    def test_a_material_without_a_colour_adds_none(self):
+        path = self.with_material("bare", metallicFactor=0.0)
+        for fmt, colored in (("obj", b"v -0.50000000 -0.50000000 -0.50000000 "), ("ply", b"property uchar red")):
+            with self.subTest(format=fmt):
+                mesh = self.invoke("3d.format.convert@1", {"format": fmt}, path)["result"]["outputs"]["mesh"]
+                with open(mesh["path"], "rb") as f:
+                    self.assertNotIn(colored, f.read())
+
+    def test_decimated_obj_keeps_parts_and_their_colours(self):
+        scene = trimesh.Scene()
+        for x, name, color in ((0, "left", [255, 0, 0, 255]), (3, "right", [0, 0, 255, 255])):
+            ball = trimesh.creation.icosphere(subdivisions=2)
+            ball.visual = trimesh.visual.TextureVisuals(material=trimesh.visual.material.PBRMaterial(baseColorFactor=color))
+            scene.add_geometry(ball, node_name=name, geom_name=name, transform=trimesh.transformations.translation_matrix([x, 0, 0]))
+        path = os.path.join(self.tmp, "balls.glb")
+        scene.export(path)
+        out = self.moved_alone(self.decimate(path, keep=0.25, format="obj"))
+        with open(out, encoding="utf-8") as f:
+            self.assertEqual(sum(line.startswith("o ") for line in f), 2)
+        mesh = trimesh.load(out, force="mesh")
+        for corner, color in zip(mesh.vertices, mesh.visual.vertex_colors):
+            self.assertEqual(tuple(int(v) for v in color[:3]), (255, 0, 0) if corner[0] < 1.5 else (0, 0, 255))
+
     def test_a_shape_written_inside_out_still_has_a_volume(self):
         solid = trimesh.creation.box()
         solid.invert()
@@ -181,6 +257,28 @@ class TrimeshTests(unittest.TestCase):
         result = self.invoke("3d.mesh.repair@1", mesh_path=broken)
         self.assertTrue(result["result"]["outputs"]["mesh"]["props"]["watertight"])
 
+    def test_repair_fills_holes_whatever_the_file_notes_for_each_face(self):
+        broken = trimesh.creation.box()
+        broken.update_faces(np.arange(len(broken.faces)) > 0)
+        binary, text, noted = (os.path.join(self.tmp, name) for name in ("binary.stl", "text.stl", "noted.ply"))
+        broken.export(binary)
+        with open(text, "w", encoding="ascii") as f:
+            f.write(trimesh.exchange.stl.export_stl_ascii(broken))
+        marked = broken.copy()
+        marked.face_attributes["quality"] = np.arange(len(marked.faces), dtype=np.float32)
+        marked.export(noted)
+        for path in (binary, text, noted):
+            for fmt in ("ply", "stl", "obj", "glb"):
+                with self.subTest(source=os.path.basename(path), fmt=fmt):
+                    response = self.invoke("3d.mesh.repair@1", {"format": fmt}, path)
+                    self.assertIn("result", response, response)
+                    out = response["result"]["outputs"]["mesh"]
+                    self.assertTrue(out["props"]["watertight"])
+                    again = trimesh.load_mesh(out["path"])
+                    again.merge_vertices()
+                    self.assertEqual(len(again.faces), 12)
+                    self.assertAlmostEqual(again.volume, 1, places=5)
+
     def test_repair_turns_an_inside_out_body_outward(self):
         with open(CUBE, encoding="utf-8") as f:
             lines = f.read().splitlines()
@@ -240,6 +338,583 @@ class TrimeshTests(unittest.TestCase):
             f.write("v 0 0 0\nv 1 0 0\nv 0 1 0\n")
         for cap in ("3d.format.convert@1", "3d.analyze.inspect@1"):
             self.assertIn("no faces", self.invoke(cap, mesh_path=path)["error"]["message"])
+
+    def sphere(self, name="sphere.ply", colors=None):
+        mesh = trimesh.creation.icosphere(subdivisions=4)     # 5120 triangles
+        if colors is not None:
+            mesh.visual.vertex_colors = colors(mesh.vertices)
+        path = os.path.join(self.tmp, name)
+        mesh.export(path)
+        return path
+
+    def decimate(self, path, **settings):
+        response = self.invoke("3d.mesh.decimate@1", settings, mesh_path=path)
+        self.assertIn("result", response, response)
+        return response["result"]["outputs"]["mesh"]
+
+    def test_decimate_keeps_the_asked_share_and_the_shape(self):
+        out = self.decimate(self.sphere(), keep=0.1)
+        self.assertLessEqual(out["props"]["faces"], 512)
+        self.assertGreater(out["props"]["faces"], 400)
+        self.assertTrue(out["props"]["watertight"])
+        np.testing.assert_allclose(trimesh.load_mesh(out["path"]).extents, [2, 2, 2], atol=0.05)
+
+    def test_decimate_face_target_wins_over_keep(self):
+        self.assertEqual(self.decimate(self.sphere(), keep=0.9, faces=300)["props"]["faces"], 300)
+
+    def test_decimate_welds_stl_corners_instead_of_tearing(self):
+        out = self.decimate(self.sphere("sphere.stl"), faces=500, format="stl")
+        self.assertTrue(out["props"]["watertight"])
+
+    def test_decimate_keeps_vertex_colours_in_place(self):
+        def halves(points):
+            return np.where(points[:, :1] > 0, [255, 0, 0, 255], [0, 0, 255, 255]).astype(np.uint8)
+
+        out = self.decimate(self.sphere(colors=halves), faces=400, format="ply")
+        mesh = trimesh.load_mesh(out["path"])
+        colors, x = mesh.visual.vertex_colors, mesh.vertices[:, 0]
+        self.assertTrue((colors[x > 0.3][:, 0] > 200).all())
+        self.assertTrue((colors[x < -0.3][:, 2] > 200).all())
+
+    def test_decimate_never_adds_faces(self):
+        self.assertEqual(self.decimate(CUBE, faces=1000)["props"]["faces"], 12)
+
+    def test_decimate_never_returns_an_empty_mesh(self):
+        self.assertGreaterEqual(self.decimate(self.sphere(), faces=1)["props"]["faces"], 4)
+
+    def test_decimate_refuses_a_textured_mesh(self):
+        response = self.invoke("3d.mesh.decimate@1", {}, mesh_path=self.textured())
+        self.assertIn("image texture", response["error"]["message"])
+
+    def test_decimate_keeps_the_colours_of_parts_with_plain_materials(self):
+        parts = []
+        for x, color in ((0, [255, 0, 0, 255]), (3, [0, 0, 255, 255])):
+            part = trimesh.creation.icosphere(subdivisions=3)
+            part.apply_translation([x, 0, 0])
+            part.visual = trimesh.visual.TextureVisuals(
+                material=trimesh.visual.material.PBRMaterial(baseColorFactor=color))
+            parts.append(part)
+        path = os.path.join(self.tmp, "two.glb")
+        trimesh.Scene(parts).export(path)
+        out = self.decimate(path, keep=0.25, format="ply")
+        mesh = trimesh.load_mesh(out["path"])
+        colors, x = mesh.visual.vertex_colors, mesh.vertices[:, 0]
+        self.assertEqual(colors[x < 1.5][:, :3].tolist(), [[255, 0, 0]] * int((x < 1.5).sum()))
+        self.assertEqual(colors[x > 1.5][:, :3].tolist(), [[0, 0, 255]] * int((x > 1.5).sum()))
+
+    def test_decimate_reads_an_uncoloured_glb(self):
+        self.assertLess(self.decimate(self.sphere("sphere.glb"), keep=0.2)["props"]["faces"], 1100)
+
+    def test_decimate_exports_obj(self):
+        out = self.decimate(self.sphere(), keep=0.2, format="obj")
+        self.assertLessEqual(out["props"]["faces"], 1100)
+        self.assertTrue(os.path.exists(out["path"]))
+
+    def test_decimate_rejects_invalid_keep(self):
+        response = self.invoke("3d.mesh.decimate@1", {"keep": 1.5}, mesh_path=self.sphere())
+        self.assertIn("error", response, response)
+
+    def test_decimate_converts_face_colours_to_vertex_colours(self):
+        mesh = trimesh.creation.icosphere(subdivisions=3)
+        face_colors = np.tile([[255, 0, 0, 255]], (len(mesh.faces), 1))
+        face_colors[mesh.vertices[mesh.faces[:, 0], 0] > 0] = [0, 0, 255, 255]
+        mesh.visual = trimesh.visual.ColorVisuals(mesh, face_colors=face_colors)
+        path = os.path.join(self.tmp, "face.ply")
+        mesh.export(path)
+        # Face-colour meshes must not crash decimation; colours are converted
+        # to vertex colours internally.
+        out = self.decimate(path, keep=0.3, format="ply")
+        self.assertGreater(out["props"]["faces"], 0)
+
+    def _open_plane(self, n=5):
+        """An n x n open plane (2 n^2 triangles) with a rectangular border."""
+        vertices = np.array([[i, j, 0.0] for i in range(n + 1) for j in range(n + 1)])
+        faces = []
+        for i in range(n):
+            for j in range(n):
+                a = i * (n + 1) + j
+                b = a + 1
+                c = a + (n + 1)
+                d = c + 1
+                faces.append([a, b, c])
+                faces.append([b, d, c])
+        return trimesh.Trimesh(vertices=vertices, faces=np.array(faces), process=False)
+
+    def test_decimate_keeps_open_border(self):
+        mesh = self._open_plane()
+        path = os.path.join(self.tmp, "open.ply")
+        mesh.export(path)
+        out = self.decimate(path, faces=10)
+        reduced = trimesh.load_mesh(out["path"])
+        # With keep_borders=True (default), border vertices can't collapse,
+        # so the bounding box stays intact.
+        np.testing.assert_allclose(reduced.bounds, mesh.bounds, atol=1e-4)
+
+    def test_decimate_keep_borders_false_allows_more_reduction(self):
+        mesh = self._open_plane()
+        path = os.path.join(self.tmp, "open.ply")
+        mesh.export(path)
+        with_borders = self.decimate(path, faces=10, keep_borders=True)
+        without_borders = self.decimate(path, faces=10, keep_borders=False)
+        # Letting borders collapse allows reduction closer to the target.
+        self.assertLessEqual(
+            without_borders["props"]["faces"], with_borders["props"]["faces"])
+
+    def test_decimate_face_colours_preserve_zones(self):
+        mesh = trimesh.creation.icosphere(subdivisions=3)
+        centroids = mesh.triangles_center
+        face_colors = np.where(
+            centroids[:, :1] > 0,
+            [255, 0, 0, 255],
+            [0, 0, 255, 255]
+        ).astype(np.uint8)
+        mesh.visual = trimesh.visual.ColorVisuals(mesh, face_colors=face_colors)
+        path = os.path.join(self.tmp, "face.ply")
+        mesh.export(path)
+        out = self.decimate(path, keep=0.3, format="ply")
+        loaded = trimesh.load_mesh(out["path"])
+        colors = loaded.visual.vertex_colors
+        x = loaded.vertices[:, 0]
+        # Vertices well inside the red half should be red; deep in blue, blue.
+        if (x > 0.5).any():
+            self.assertTrue((colors[x > 0.5][:, 0] > 200).all())
+        if (x < -0.5).any():
+            self.assertTrue((colors[x < -0.5][:, 2] > 200).all())
+
+    def _two_part_scene(self, path="two.glb"):
+        scene = trimesh.Scene()
+        for x, color in ((0, [255, 0, 0, 255]), (3, [0, 0, 255, 255])):
+            part = trimesh.creation.icosphere(subdivisions=3)
+            part.visual = trimesh.visual.TextureVisuals(
+                material=trimesh.visual.material.PBRMaterial(
+                    baseColorFactor=color, metallicFactor=0.5, roughnessFactor=0.3))
+            scene.add_geometry(part, transform=trimesh.transformations.translation_matrix([x, 0, 0]))
+        p = os.path.join(self.tmp, path)
+        scene.export(p)
+        return p
+
+    def test_decimate_bakes_node_transforms_into_flat_formats(self):
+        path = self._two_part_scene()
+        for fmt in ("ply", "stl"):
+            for keep in (0.25, 1.0):
+                with self.subTest(format=fmt, keep=keep):
+                    out = self.decimate(path, keep=keep, format=fmt)
+                    mesh = trimesh.load_mesh(out["path"])
+                    np.testing.assert_allclose(mesh.bounds, [[-1, -1, -1], [4, 1, 1]], atol=0.05)
+                    self.assertEqual(len(mesh.faces), out["props"]["faces"])
+                    if fmt == "ply":
+                        x = mesh.vertices[:, 0]
+                        colors = mesh.visual.vertex_colors[:, :3]
+                        self.assertTrue((colors[x < 1.5] == [255, 0, 0]).all())
+                        self.assertTrue((colors[x > 1.5] == [0, 0, 255]).all())
+
+    def test_decimate_scene_keeps_parts_and_materials(self):
+        path = self._two_part_scene()
+        out = self.decimate(path, keep=0.25, format="glb")
+        loaded = trimesh.load_scene(out["path"])
+        geoms = [g for g in loaded.geometry.values()
+                 if isinstance(g, trimesh.Trimesh)]
+        self.assertEqual(len(geoms), 2)
+        for g in geoms:
+            mat = g.visual.material
+            self.assertEqual(mat.metallicFactor, 0.5)
+            self.assertEqual(mat.roughnessFactor, 0.3)
+        total_faces = sum(len(g.faces) for g in geoms)
+        self.assertLess(total_faces, 2 * 1280)  # reduced from ~2560
+
+    def test_decimate_scene_face_budget_distributed(self):
+        path = self._two_part_scene()
+        out = self.decimate(path, faces=400, format="glb")
+        loaded = trimesh.load_scene(out["path"])
+        geoms = [g for g in loaded.geometry.values()
+                 if isinstance(g, trimesh.Trimesh)]
+        total = sum(len(g.faces) for g in geoms)
+        self.assertGreaterEqual(total, 8)  # at least 4 per part
+        self.assertLessEqual(total, 400)
+
+    def combine(self, first, second, **settings):
+        out_dir = tempfile.mkdtemp(dir=self.tmp)
+        reply = self.call({"method": "invoke", "params": {
+            "capability": "3d.mesh.boolean@1", "settings": settings, "output_dir": out_dir,
+            "inputs": {"mesh": {"path": first}, "tool": {"path": second}}}})[0]
+        return reply["result"]["outputs"]["mesh"] if "result" in reply else reply["error"]["message"]
+
+    def solid(self, name, mesh, color=None):
+        path = os.path.join(self.tmp, name)
+        if color:
+            mesh.visual.vertex_colors = color
+        mesh.export(path)
+        return path
+
+    def test_boolean_volumes(self):
+        box = self.solid("box.stl", trimesh.creation.box((2, 2, 2)))
+        half = {"move": "1,0,0"}
+        for operation, volume in (("join", 12), ("cut", 4), ("overlap", 4)):
+            for fmt in ("glb", "obj", "stl", "ply", "3mf"):
+                made = self.combine(box, box, operation=operation, format=fmt, **half)
+                self.assertAlmostEqual(made["props"]["volume"], volume, places=4)
+                self.assertTrue(made["props"]["watertight"] and made["props"]["models_touch"], (operation, fmt))
+                self.assertAlmostEqual(abs(trimesh.load(made["path"], force="mesh").volume), volume, places=3)
+
+    def test_plain_glb_reopens_as_a_closed_volume_without_repair(self):
+        box = self.solid("box.obj", trimesh.creation.box())
+        for operation in ("join", "cut", "overlap"):
+            with self.subTest(operation=operation):
+                output = self.combine(box, box, move="0.3,0,0", operation=operation, format="glb")
+                mesh = trimesh.load(output["path"], force="mesh", process=False)
+                self.assertTrue(mesh.is_volume)
+
+    def test_boolean_keeps_the_colours_on_both_sides_of_a_cut(self):
+        box = self.solid("red.glb", trimesh.creation.box((2, 2, 2)), [255, 0, 0, 255])
+        rod = self.solid("blue.glb", trimesh.creation.cylinder(0.5, 4), [0, 0, 255, 255])
+        mesh = trimesh.load(self.combine(box, rod, operation="cut")["path"], force="mesh")
+        self.assertEqual({tuple(color) for color in mesh.visual.vertex_colors.tolist()},
+                         {(255, 0, 0, 255), (0, 0, 255, 255)})
+        inside = np.hypot(*mesh.vertices[:, :2].T) < 0.6
+        walls = inside[mesh.faces].all(axis=1)
+        self.assertTrue((mesh.visual.vertex_colors[mesh.faces[walls]] == [0, 0, 255, 255]).all())
+
+    def test_boolean_scale_leaves_play_for_a_fitting_part(self):
+        box = self.solid("box.stl", trimesh.creation.box((4, 4, 4)))
+        peg = self.solid("peg.stl", trimesh.creation.box((1, 1, 1)))
+        self.assertAlmostEqual(self.combine(box, peg, operation="cut", scale=1.1)["props"]["volume"], 64 - 1.331, places=4)
+
+    def test_boolean_reads_a_model_written_inside_out(self):
+        wrong = trimesh.creation.box((2, 2, 2))
+        wrong.invert()
+        small = self.solid("small.stl", trimesh.creation.box((1, 1, 1)))
+        self.assertAlmostEqual(self.combine(self.solid("wrong.stl", wrong), small, operation="cut")["props"]["volume"], 7)
+
+    def test_boolean_says_why_it_cannot_work(self):
+        box = self.solid("box.stl", trimesh.creation.box((1, 1, 1)))
+        big = self.solid("big.stl", trimesh.creation.box((2, 2, 2)))
+        whole = trimesh.creation.box()
+        torn = self.solid("torn.stl", trimesh.Trimesh(whole.vertices, whole.faces[:-1], process=False))
+        self.assertIn("separate", self.combine(box, box, move="5,0,0"))
+        self.assertIn(os.path.basename(torn), self.combine(box, torn))
+        self.assertIn("second model is not a closed solid", self.combine(box, torn))
+        self.assertIn("do not overlap", self.combine(box, box, operation="overlap", move="5,0,0"))
+        self.assertIn("nothing is left", self.combine(box, big, operation="cut"))
+        self.assertIn("three numbers", self.combine(box, big, move="1,2"))
+        self.assertFalse(self.combine(box, box, operation="cut", move="5,0,0")["props"]["models_touch"])
+
+    def pieces(self, model, **settings):
+        path = model
+        if not isinstance(model, str):
+            path = os.path.join(self.tmp, "kit.stl")
+            model.export(path)
+        reply = self.invoke("3d.mesh.split-parts@1", settings, path)
+        if "error" in reply:
+            return reply["error"]["message"], None, None
+        out = reply["result"]["outputs"]["archive"]
+        with zipfile.ZipFile(out["path"]) as z:
+            parts = {name: trimesh.load(io.BytesIO(z.read(name)), file_type=name.rsplit(".")[-1], force="mesh")
+                     for name in z.namelist() if name != "manifest.json"}
+            return parts, json.loads(z.read("manifest.json")), out["props"]
+
+    @staticmethod
+    def kit(*shapes):
+        return trimesh.util.concatenate([shape.copy().apply_translation(at) for shape, at in shapes])
+
+    def test_each_loose_piece_becomes_a_file_in_its_place(self):
+        kit = self.kit((trimesh.creation.box((2, 2, 2)), (10, 0, 5)), (trimesh.creation.box((6, 4, 2)), (0, 0, 1)),
+                       (trimesh.creation.icosphere(radius=0.5), (0, 9, 0)))
+        parts, listed, props = self.pieces(kit)
+        self.assertEqual(list(parts), ["part-01.stl", "part-02.stl", "part-03.stl"])
+        self.assertEqual([row["size"] for row in listed["parts"]][:2], [[6, 4, 2], [2, 2, 2]])
+        self.assertEqual(listed["parts"][1]["center"], [10, 0, 5])
+        self.assertTrue(all(row["closed"] for row in listed["parts"]))
+        np.testing.assert_allclose(parts["part-02.stl"].bounds, [[9, -1, 4], [11, 1, 6]])
+        self.assertAlmostEqual(sum(part.volume for part in parts.values()), kit.volume, places=4)
+        self.assertEqual((props["count"], props["left_out"]), (3, 0))
+
+    def test_ground_centres_pieces_on_the_floor(self):
+        kit = self.kit((trimesh.creation.box((2, 2, 2)), (10, 3, 5)), (trimesh.creation.box((6, 4, 2)), (0, 0, 1)))
+        for fmt, bounds in (("stl", [[-1, -1, 0], [1, 1, 2]]), ("glb", [[-1, 0, -1], [1, 2, 1]])):
+            with self.subTest(format=fmt):
+                parts, _, _ = self.pieces(kit, place="ground", format=fmt)
+                np.testing.assert_allclose(parts[f"part-02.{fmt}"].bounds, bounds, atol=1e-6)
+
+    def test_a_hollow_stays_with_its_piece(self):
+        hollow = trimesh.creation.box((3, 3, 3))
+        hollow.invert()
+        loose_ball = trimesh.creation.icosphere(radius=0.5)       # rattles inside the hollow
+        for turned in (False, True):
+            with self.subTest(inside_out=turned):
+                rattle = self.kit((trimesh.creation.box((4, 4, 4)), (0, 0, 0)), (hollow, (0, 0, 0)), (loose_ball, (0, 0, 0)))
+                if turned:
+                    rattle.invert()
+                parts, listed, _ = self.pieces(rattle)
+                self.assertEqual([row["faces"] for row in listed["parts"]], [24, len(loose_ball.faces)])
+                self.assertAlmostEqual(abs(parts["part-01.stl"].volume), 64 - 27, places=4)
+
+    def test_crumbs_are_left_out_and_counted(self):
+        crumbs = [(trimesh.creation.box((0.01, 0.01, 0.01)), (5 + n, 0, 0)) for n in range(4)]
+        scan = self.kit((trimesh.creation.box((4, 4, 4)), (0, 0, 0)), *crumbs)
+        self.assertEqual({k: v for k, v in self.pieces(scan)[2].items() if k != "bytes"}, {"count": 1, "left_out": 4})
+        self.assertEqual(self.pieces(scan, smallest=0)[2]["count"], 5)
+
+    def test_colours_and_pictures_stay_on_the_pieces(self):
+        parts, _, _ = self.pieces(self.textured(), format="glb")
+        self.assertEqual(list(parts), ["part-01.glb"])        # texture seams are not gaps
+        picture = parts["part-01.glb"].visual.material.baseColorTexture
+        self.assertEqual(picture.convert("RGB").getpixel((4, 4)), (255, 0, 0))
+
+
+    def test_split_keeps_the_shell_with_its_own_hollow_even_beside_a_larger_inverted_part(self):
+        shell = trimesh.creation.box((4, 4, 4))
+        inner = trimesh.creation.box((3, 3, 3))
+        inner.invert()
+        other = trimesh.creation.box((10, 10, 10))
+        other.invert()
+        kit = self.kit((shell, (0, 0, 0)), (inner, (0, 0, 0)), (other, (12, 0, 0)))
+        parts, listed, _ = self.pieces(kit)
+        self.assertEqual([row["faces"] for row in listed["parts"]], [12, 24])
+        self.assertAlmostEqual(parts["part-02.stl"].volume, 37)
+
+    def test_split_does_not_swallow_an_overlapping_or_open_part(self):
+        shell = trimesh.creation.box((4, 4, 4))
+        overlap = trimesh.creation.box()
+        overlap.invert()
+        flap = trimesh.Trimesh(vertices=[[0, 0, 1], [0, 1, 1], [1, 0, 1]], faces=[[0, 1, 2]])
+        for extra, at in [(overlap, (1.75, 0, 0)), (flap, (0, 0, 0))]:
+            with self.subTest(at=at):
+                kit = self.kit((shell, (0, 0, 0)), (extra, at))
+                _, _, props = self.pieces(kit)
+                self.assertEqual(props["count"], 2)
+
+    def test_split_3mf_archive_is_reproducible(self):
+        def archive():
+            info = self.invoke("3d.mesh.split-parts@1", {"format": "3mf"})["result"]["outputs"]["archive"]
+            with open(info["path"], "rb") as stream:
+                return stream.read()
+        self.assertEqual(archive(), archive())
+
+    def test_split_validates_settings_and_limits_outputs(self):
+        for key, value in [("format", "off"), ("place", "side"), ("smallest", 101), ("smallest", -1)]:
+            with self.subTest(key=key):
+                reply = self.invoke("3d.mesh.split-parts@1", {key: value})
+                self.assertIn(key, reply["error"]["message"])
+        parts = [(trimesh.creation.box(), (2 * n, 0, 0)) for n in range(501)]
+        self.assertIn("500", self.pieces(self.kit(*parts))[0])
+
+
+class SlicesTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def saved(self, mesh, name="model.stl"):
+        path = os.path.join(self.tmp, name)
+        mesh.export(path)
+        return path
+
+    def slices(self, path, **settings):
+        """The report, and for each layer its outlines as lists of points."""
+        import re
+        import xml.etree.ElementTree as ET
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "3d.format.slices@1", "inputs": {"mesh": {"path": path}}, "settings": settings,
+            "output_dir": tempfile.mkdtemp(dir=self.tmp)}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, encoding="utf-8").stdout)
+        if "error" in reply:
+            return reply["error"]["message"], None, None
+        made, name = reply["result"]["outputs"]["vector"], "{http://www.w3.org/2000/svg}"
+        self.svg = made["path"]
+        cut, engrave = ET.parse(made["path"]).getroot().findall(name + "g")
+        layers = {path.get("id"): [np.array([[float(n) for n in point.split()] for point in part.split("L")])
+                                   for part in re.findall("M([^MZ]+)Z", path.get("d"))] for path in cut}
+        return made["props"], layers, [mark.get("id") for mark in engrave]
+
+    @staticmethod
+    def area(loop):
+        x, y = loop.T
+        return abs(x @ np.roll(y, -1) - y @ np.roll(x, -1)) / 2
+
+    def test_a_box_becomes_equal_layers_without_spare_points(self):
+        props, layers, numbers = self.slices(self.saved(trimesh.creation.box((40, 30, 12))), thickness=3)
+        self.assertEqual((props["layers"], props["outlines"], props["model_height"]), (4, 4, 12))
+        self.assertEqual(numbers, [f"number-{n}" for n in range(1, 5)])
+        for (loop,) in layers.values():
+            self.assertEqual(len(loop), 4)
+            np.testing.assert_allclose(np.ptp(loop, axis=0), (40, 30), atol=0.01)
+
+    def test_layers_stack_up_to_the_volume_and_keep_holes(self):
+        tube = trimesh.creation.annulus(8, 20, 30, sections=96)
+        props, layers, _ = self.slices(self.saved(tube), thickness=2)
+        self.assertEqual((props["layers"], props["outlines"]), (15, 30))
+        volume = sum(max(areas) - min(areas) for areas in ([self.area(loop) for loop in loops] for loops in layers.values())) * 2
+        self.assertAlmostEqual(volume / tube.volume, 1, delta=0.01)
+        ball = trimesh.creation.icosphere(subdivisions=4, radius=25)
+        _, layers, _ = self.slices(self.saved(ball), thickness=1)
+        volume = sum(self.area(loop) for loops in layers.values() for loop in loops)
+        self.assertAlmostEqual(volume / ball.volume, 1, delta=0.01)
+
+    def test_nothing_is_mirrored(self):
+        """An L seen from above has its foot at the lower right, whichever way is up."""
+        letter = trimesh.util.concatenate([trimesh.creation.box((10, 40, 6)), trimesh.creation.box((20, 10, 6))])
+        letter.apply_translation((0, 0, 3))
+        corners = [[0, 0], [30, 0], [30, 10], [10, 10], [10, 40], [0, 40]]
+        triangles = [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5]]
+        points = [[x, y, z] for z in (0, 6) for x, y in corners]
+        faces = [t[::-1] for t in triangles] + [[n + 6 for n in t] for t in triangles]
+        for n in range(6):
+            m = (n + 1) % 6
+            faces += [[n, m, m + 6], [n, m + 6, n + 6]]
+        flat = trimesh.Trimesh(points, faces)
+        self.assertTrue(flat.is_volume)
+        standing = flat.copy()              # the same letter in a format where y is up
+        standing.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, (1, 0, 0)))
+        for path in (self.saved(flat, "flat.stl"), self.saved(standing, "standing.glb")):
+            _, layers, _ = self.slices(path, thickness=6)
+            (loop,), = layers.values()
+            loop = loop - loop.min(axis=0)
+            self.assertEqual(len(loop), 6)
+            # The sheet's y points down, so the foot is at the largest y and reaches right.
+            self.assertAlmostEqual(loop[loop[:, 1] > 39.9][:, 0].max(), 30, delta=0.01)
+            self.assertAlmostEqual(loop[loop[:, 1] < 0.1][:, 0].max(), 10, delta=0.01)
+
+    def test_height_sets_the_size_and_rows_fit_the_sheet(self):
+        path = self.saved(trimesh.creation.cylinder(5, 10, sections=48))
+        props, layers, _ = self.slices(path, height=50, thickness=5, sheet_width=120, gap=4)
+        self.assertEqual((props["layers"], props["model_height"]), (10, 50))
+        self.assertLessEqual(props["width"], 120)
+        boxes = [(loop.min(axis=0), loop.max(axis=0)) for (loop,) in layers.values()]
+        for n, (low, high) in enumerate(boxes):
+            self.assertGreaterEqual(min(low), 3.99)
+            for low2, high2 in boxes[:n]:
+                self.assertTrue((low >= high2 + 3.98).any() or (low2 >= high + 3.98).any())
+
+    def test_what_cannot_be_cut_is_refused(self):
+        box = trimesh.creation.box((40, 30, 12))
+        path = self.saved(trimesh.Trimesh(box.vertices, box.faces[:-1], process=False), "open.stl")
+        self.assertIn("3d.mesh.repair", self.slices(path)[0])
+        path = self.saved(box)
+        self.assertIn("does not fit", self.slices(path, sheet_width=30)[0])
+        self.assertIn("would need", self.slices(path, height=5000, thickness=1)[0])
+
+    def test_open_contours_and_holes_inside_the_number_band(self):
+        import runpy
+        helpers = runpy.run_path(os.path.join(os.path.dirname(ADAPTER), "slices.py"))
+        outside = np.array([[0., 0.], [40., 0.], [40., 40.], [0., 40.]])
+        with self.assertRaisesRegex(ValueError, "open"):
+            helpers["_loops"](np.stack([outside[:-1], outside[1:]], axis=1), 1e-6)
+        hole = np.array([[18., 5.], [22., 5.], [22., 6.], [18., 6.]])
+        x, y, room = helpers["_roomiest"]([outside, hole], 5)
+        self.assertGreater(room, 5)
+        self.assertFalse(18 <= x <= 22 and 5 - 2.5 <= y <= 6 + 2.5)
+
+    def test_numbers_can_be_left_out_and_runs_repeat(self):
+        path = self.saved(trimesh.creation.icosphere(subdivisions=2, radius=20))
+        self.assertEqual(self.slices(path, numbers=False)[2], [])
+        files = []
+        for _ in range(2):
+            self.slices(path)
+            with open(self.svg, "rb") as f:
+                files.append(f.read())
+        self.assertEqual(*files)
+
+
+class ReliefTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def saved(self, image, name="picture.png", **options):
+        path = os.path.join(self.tmp, name)
+        image.save(path, **options)
+        return path
+
+    def relief(self, path, **settings):
+        request = {"jsonrpc": "2.0", "id": 1, "method": "invoke", "params": {
+            "capability": "image.convert.relief@1", "inputs": {"image": {"path": path}}, "settings": settings,
+            "output_dir": tempfile.mkdtemp(dir=self.tmp)}}
+        reply = json.loads(subprocess.run([sys.executable, "-I", "-X", "utf8", ADAPTER], input=json.dumps(request) + "\n",
+                                          capture_output=True, text=True, encoding="utf-8").stdout)
+        if "error" in reply:
+            return reply["error"]["message"], None
+        made = reply["result"]["outputs"]["mesh"]
+        self.mesh_path = made["path"]
+        return made["props"], trimesh.load_mesh(made["path"])
+
+    @staticmethod
+    def height(mesh, x, y):
+        """The height of the front at a place given as shares of the width and height."""
+        place = mesh.bounds[0][:2] + mesh.extents[:2] * (x, y)
+        front = mesh.vertices[mesh.vertices[:, 2] > 1e-6]
+        return front[np.hypot(*(front[:, :2] - place).T).argmin()][2]
+
+    @staticmethod
+    def corners():
+        """Black, but white at the top left and gray at the bottom right."""
+        image = Image.new("L", (120, 80), 0)
+        image.paste(255, (0, 0, 60, 40))
+        image.paste(128, (60, 40, 120, 80))
+        return image
+
+    def test_bright_parts_stand_out_and_nothing_is_mirrored(self):
+        props, mesh = self.relief(self.saved(self.corners()), width=60, depth=2, base=1, smooth=0)
+        self.assertTrue(mesh.is_volume)
+        np.testing.assert_allclose(mesh.extents, (60, 40, 3), atol=0.6)
+        self.assertEqual((props["width"], props["thickest"], props["watertight"]), (60, 3, True))
+        for x, y, wanted in ((0.2, 0.8, 3), (0.8, 0.8, 1), (0.2, 0.2, 1), (0.8, 0.2, 1 + 2 * 128 / 255)):
+            self.assertAlmostEqual(self.height(mesh, x, y), wanted, delta=0.02)
+
+    def test_a_lithophane_is_thick_where_the_photo_is_dark(self):
+        _, mesh = self.relief(self.saved(self.corners()), kind="lithophane", depth=2, base=1, smooth=0)
+        self.assertAlmostEqual(self.height(mesh, 0.2, 0.8), 1, delta=0.02)
+        self.assertAlmostEqual(self.height(mesh, 0.8, 0.8), 3, delta=0.02)
+        # A middle gray lets about a fifth of the light through, not half of it.
+        self.assertAlmostEqual(self.height(mesh, 0.8, 0.2), 1 + 2 * np.log((128 / 255) ** 2.2) / np.log(0.02), delta=0.02)
+
+    def test_the_longer_side_gets_the_width_and_phone_photos_stand_upright(self):
+        photo = self.corners().convert("RGB")
+        exif = Image.Exif()
+        exif[0x0112] = 6                    # turn right to see it upright
+        props, mesh = self.relief(self.saved(photo, "phone.jpg", exif=exif, quality=95), width=90, smooth=0)
+        self.assertAlmostEqual(props["height"], 90, delta=0.01)
+        self.assertAlmostEqual(props["width"], 60, delta=1)
+        self.assertGreater(self.height(mesh, 0.8, 0.8), self.height(mesh, 0.2, 0.8) + 1)
+
+    def test_cutouts_and_fine_depth_maps(self):
+        cutout = Image.new("RGBA", (80, 80), (255, 255, 255, 0))
+        cutout.paste((200, 200, 200, 255), (20, 20, 60, 60))
+        cutout.paste((90, 90, 90, 255), (20, 20, 40, 60))
+        _, mesh = self.relief(self.saved(cutout, "cutout.png"), depth=2, base=1, smooth=0)
+        self.assertAlmostEqual(self.height(mesh, 0.05, 0.5), 1, delta=0.01)
+        self.assertAlmostEqual(self.height(mesh, 0.65, 0.5), 3, delta=0.01)
+        slope = np.tile(np.linspace(20000, 21000, 200), (50, 1)).astype(np.uint16)
+        _, mesh = self.relief(self.saved(Image.fromarray(slope), "depth.png"), depth=10, detail=200, smooth=0.5)
+        steps = {round(z, 2) for z in mesh.vertices[:, 2]}
+        self.assertGreater(len(steps), 150)         # 8 bits would leave only four
+
+    def test_cutout_silhouette_and_keyed_depth_keep_the_base_flat(self):
+        image = Image.new("RGBA", (12, 8), (255, 255, 255, 0))
+        image.paste((255, 255, 255, 255), (3, 2, 9, 6))
+        values = np.full((8, 12), 65535, np.uint16)
+        values[2:6, 3:9] = 32768
+        for path, high in [(self.saved(image), 3), (self.saved(Image.fromarray(values), "deep.png", transparency=65535), 2)]:
+            props, mesh = self.relief(path, width=60, depth=2, base=1, smooth=0)
+            self.assertAlmostEqual(props["height"], 40)
+            self.assertAlmostEqual(self.height(mesh, 0.05, 0.5), 1, places=3)
+            self.assertAlmostEqual(self.height(mesh, 0.5, 0.5), high, places=3)
+
+    def test_separate_3mf_exports_are_identical_closed_solids(self):
+        path = self.saved(self.corners())
+        results = []
+        for _ in range(2):
+            _, mesh = self.relief(path, format="3mf")
+            self.assertTrue(mesh.is_volume)
+            with open(self.mesh_path, "rb") as f:
+                results.append(f.read())
+        self.assertTrue(results[0] == results[1])
+
+    def test_invert_formats_and_refusals(self):
+        path = self.saved(self.corners())
+        _, mesh = self.relief(path, invert=True, depth=2, base=1, smooth=0, format="glb")
+        self.assertAlmostEqual(self.height(mesh, 0.2, 0.8), 1, delta=0.02)
+        self.assertIn("even brightness", self.relief(self.saved(Image.new("RGB", (50, 50), "gray"), "flat.png"))[0])
 
 
 if __name__ == "__main__":

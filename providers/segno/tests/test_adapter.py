@@ -59,6 +59,34 @@ class SegnoTests(unittest.TestCase):
 
         self.assertEqual(svg("utf-8-sig"), svg("utf-8"))
 
+    def make(self, text=None, encoding="utf-8", **settings):
+        if text is not None:
+            with open(self.txt, "w", encoding=encoding) as f:
+                f.write(text)
+        reply = self.call({"method": "invoke", "params": {
+            "capability": "design.code.qr@1", "settings": settings,
+            "inputs": {"text": {"path": self.txt}}, "output_dir": self.tmp}})[0]
+        if "error" in reply:
+            return reply["error"]["message"]
+        with open(reply["result"]["outputs"]["vector"]["path"], encoding="utf-8") as f:
+            return f.read()
+
+    def test_text_written_by_powershell(self):
+        self.assertEqual(self.make("Caf\u00e9 \u0633\u0644\u0627\u0645\n", "utf-16"), self.make("Caf\u00e9 \u0633\u0644\u0627\u0645\n"))
+        self.assertIn("Save the file as UTF-8", self.make("Caf\u00e9", "cp1252"))
+
+    def test_a_code_nobody_could_see_is_refused(self):
+        for dark, light in (("#ffffff", "#ffffff"), ("white", "#FFF"), ("#224488", "224488")):
+            with self.subTest(dark=dark, light=light):
+                self.assertIn("blank square", self.make(dark=dark, light=light))
+        self.assertIn('class="qrline"', self.make(dark="#ffffff", light="#224488"))
+        self.assertIn('class="qrline"', self.make(dark="#ffffff", light="transparent"))
+
+    def test_text_that_is_too_long_says_what_to_do(self):
+        text = "a" * 2000
+        self.assertIn("(2000 characters). Shorten it, choose L", self.make(text, error_correction="H"))
+        self.assertIn("<svg", self.make(text, error_correction="L"))
+
     def test_transparent_background(self):
         def svg(light):
             path = self.call({"method": "invoke", "params": {

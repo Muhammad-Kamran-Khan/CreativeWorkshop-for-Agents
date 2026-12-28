@@ -203,6 +203,12 @@ class InfoTests(unittest.TestCase):
         info, _ = self.probe(FIXTURES, "audio", "tone.wav")
         self.assertIsNone(info["audio"][0]["default"])
 
+    def test_fractional_rotations_wrap_without_losing_precision(self):
+        for angle, expected in (("12.5", 12.5), ("-0.1", 359.9), ("721.125", 1.125), ("360", 0)):
+            with self.subTest(angle=angle):
+                info = self.report("Matroska", _track("Video", rotation=angle))
+                self.assertEqual(info["video"][0]["rotation"], expected)
+
     def test_unknown_or_nonfinite_metadata_does_not_invent_facts(self):
         video = _track("Video", frame_rate="Unknown", scan_type="Unknown", rotation="Unknown",
                        duration="N/A", pixel_aspect_ratio="NaN", bit_rate="inf")

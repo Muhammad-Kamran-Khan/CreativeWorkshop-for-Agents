@@ -1,0 +1,16 @@
+recipe: design.brand.campaign-kit
+version: 1.0.0
+summary: "Extract a brand kit from an image and create matched social card, Open Graph banner, poster and slide layouts."
+inputs: { image: Image }
+outputs:
+  brand-kit: { type: Archive, from: $kit }
+  square-card: { type: Image, from: $square }
+  og-banner: { type: Image, from: $banner }
+  poster: { type: Image, from: $poster }
+  slide: { type: Image, from: $slide }
+steps:
+  kit: { use: design.brand.extract-kit, in: $inputs.image }
+  square: { use: design.brand.apply-kit, in: { source: $inputs.image, kit: $kit }, with: {"layout":"social-card"} }
+  banner: { use: design.brand.apply-kit, in: { source: $inputs.image, kit: $kit }, with: {"layout":"og-banner"} }
+  poster: { use: design.brand.apply-kit, in: { source: $inputs.image, kit: $kit }, with: {"layout":"poster"} }
+  slide: { use: design.brand.apply-kit, in: { source: $inputs.image, kit: $kit }, with: {"layout":"slide"} }

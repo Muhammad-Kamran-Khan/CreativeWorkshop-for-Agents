@@ -14,7 +14,10 @@ activity:
   last_push: '2026-12-18'
   latest_release: v4.0.0
   archived: false
-status: triaged
+status: integrated
+selected_for:
+- vector.convert.mesh
 could_add:
 - 3d.mesh.boolean
-notes: '3d-animation: Used as trimesh''s boolean engine; direct use adds nothing for now'
+notes: '3d-animation: Used as trimesh''s boolean engine; used directly to turn flat artwork
+  into closed solids.'

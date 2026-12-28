@@ -1,0 +1,21 @@
+source: github.com/mozman/ezdxf
+name: ezdxf
+discovered: '2026-12-28'
+via:
+- contributor
+language: Python
+license: MIT
+forms:
+- library
+- cli
+integration: library
+install: pip install ezdxf
+activity:
+  stars: 1620
+  last_push: '2026-12-28'
+  latest_release: 1.4.5
+  archived: false
+status: integrated
+selected_for:
+- vector.convert.dxf
+notes: 'vector: Reads and writes DXF drawings, the format of cutting machines and CAD.'

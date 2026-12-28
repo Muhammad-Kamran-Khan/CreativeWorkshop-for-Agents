@@ -1,1 +1,2 @@
 python-barcode==0.16.1
+pillow==13.0.0

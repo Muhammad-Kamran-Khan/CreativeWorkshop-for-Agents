@@ -1,0 +1,19 @@
+capability: color.accessibility.fix-contrast
+version: 1.0.0
+summary: Change the colours of a palette just enough to be readable as text on a background (WCAG contrast), and keep their hue.
+inputs:
+  palette: { type: Palette, primary: true, description: "the colours for text, icons or buttons" }
+outputs:
+  palette: { type: Palette, primary: true, description: "the same colours in the same order, darker or lighter where that was needed" }
+  report: { type: Data, description: "every colour before and after, with its contrast ratio" }
+settings:
+  background:
+    type: string
+    default: "#ffffff"
+    description: "the solid colour behind the text"
+  level:
+    type: string
+    enum: [large-text, text, strict]
+    default: text
+    description: "large-text needs 3:1 (headings, icons, buttons), text needs 4.5:1 (AA), strict needs 7:1 (AAA)"
+deterministic: true

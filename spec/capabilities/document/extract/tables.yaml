@@ -7,5 +7,5 @@ outputs:
   tables: { type: Data, primary: true }
 settings:
   format: { type: string, enum: [json, csv], default: json, description: "output data format (json with page metadata or flat csv)" }
-  pages:  { type: string, default: "", description: "optional 1-based page list or range such as '1-2' (empty checks all pages)" }
+  pages:  { type: string, default: "", description: "optional pages or ranges such as '1-2', '4-', 'odd' or 'l' for the last (empty checks all pages)" }
 deterministic: true

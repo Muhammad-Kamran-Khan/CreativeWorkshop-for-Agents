@@ -17,6 +17,8 @@ activity:
 status: integrated
 selected_for:
 - audio.analyze.beats
+- audio.analyze.key
 - audio.analyze.pitch
 - audio.analyze.tempo
-notes: 'audio: Standard permissive music-analysis library for tempo, beats, onsets and pitch tracking.'
+- video.audio.sync
+notes: 'audio: Standard permissive music-analysis library for tempo, beats, onsets, pitch tracking, musical key and microphone synchronization.'

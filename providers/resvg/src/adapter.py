@@ -1,4 +1,6 @@
 """resvg provider: speaks provider-protocol@1 for SVG rasterization, path normalization, and text outlining."""
+import codecs
+import contextlib
 import json
 import os
 import re
@@ -6,6 +8,10 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import resvg_py
 
@@ -31,6 +37,40 @@ def _run_usvg(args):
     if proc.returncode != 0:
         msg = (proc.stderr or proc.stdout).strip()
         raise RuntimeError(f"usvg failed (exit {proc.returncode}): {msg[-400:]}")
+    return proc
+
+
+# usvg knows only the first of each. The others look like it, or come with Linux systems.
+GENERIC_FONTS = {
+    "serif": ("Times New Roman", "Liberation Serif", "Tinos", "Times", "Noto Serif", "DejaVu Serif", "FreeSerif"),
+    "sans-serif": ("Arial", "Liberation Sans", "Arimo", "Helvetica", "Noto Sans", "DejaVu Sans", "FreeSans"),
+    "monospace": ("Courier New", "Liberation Mono", "Cousine", "Menlo", "Noto Sans Mono", "DejaVu Sans Mono", "FreeMono"),
+}
+
+
+def _resources(inp):
+    return ["--resources-dir", os.path.dirname(os.path.abspath(inp))]
+
+
+def _outline_text(inp, out, args, default_font="serif"):
+    """Turn the text into shapes. usvg drops text whose font is not installed, so give it one that is."""
+    # usvg takes the serif font for any other that is missing, without a word. An impossible name makes it tell.
+    default = "?" if default_font in GENERIC_FONTS else default_font
+    proc = _run_usvg(["--font-family", default, "--serif-family", "?", *args, inp, out])
+    missing = list(dict.fromkeys(re.findall(r"No match for '(.*)' font-family", proc.stderr)))
+    if not missing:
+        return []
+    listed = _run_usvg(["--list-fonts", inp, out]).stdout
+    installed = dict.fromkeys(re.findall(r"'([^']+) \([^()']*\)'", listed))
+    if not installed:
+        raise ValueError("this SVG has text, but no font is installed on this computer to draw it with")
+    fonts = {kind: next((name for name in names if name in installed), None) for kind, names in GENERIC_FONTS.items()}
+    fonts["serif"] = fonts["serif"] or fonts["sans-serif"] or next(iter(installed))
+    for kind, name in fonts.items():
+        args = [*args, f"--{kind}-family", name or fonts["serif"]]
+    _run_usvg(["--font-family", fonts.get(default_font) or default_font, *args, inp, out])
+    # A kind of font, such as serif, has no quotes. Any font of that kind will do.
+    return [f"Font not installed, another one is used: {names}" for names in missing if '"' in names and names != '"?"']
 
 
 def _check_size(inp, width, height, zoom, out_dir):
@@ -53,13 +93,229 @@ def _check_size(inp, width, height, zoom, out_dir):
         raise ValueError(f"output of {w:.0f}x{h:.0f} pixels is too large to render; lower zoom, width or height")
 
 
+def _find_missing_linked_images(svg_path, base_dir):
+    try:
+        tree = ET.parse(svg_path)
+    except (ET.ParseError, OSError):
+        return []
+    svg = "{http://www.w3.org/2000/svg}"
+    xlink_href = "{http://www.w3.org/1999/xlink}href"
+    missing = []
+    for elem in tree.iter():
+        if elem.tag not in ("image", "feImage", f"{svg}image", f"{svg}feImage"):
+            continue
+        href = elem.get("href", elem.get(xlink_href, "")).strip()
+        try:
+            url = urlsplit(href)
+            name = Path(unquote(url.path))
+            if url.scheme or url.netloc or not url.path or name.anchor:
+                continue
+            asset = (base_dir / name).resolve()
+            if asset.is_relative_to(base_dir) and not asset.is_file():
+                missing.append(href)
+        except (OSError, RuntimeError, ValueError):
+            # An invalid or unreadable relative reference is also unavailable.
+            missing.append(href)
+    return list(dict.fromkeys(missing))
+
+
+# CSS variables also work in these attributes, but not in others, such as transform.
+STYLE_ATTRIBUTES = {
+    "color", "fill", "fill-opacity", "flood-color", "flood-opacity", "font-family", "font-size", "font-weight", "lighting-color", "opacity",
+    "stop-color", "stop-opacity", "stroke", "stroke-dasharray", "stroke-opacity", "stroke-width", "style"}
+DEFINITION = re.compile(r"(?:^|(?<=;))\s*(--[\w-]+)\s*:([^;{}]*);?")
+
+
+def _fill_in(css, find, depth=0):
+    """Replace each var(--name, fallback) that has a value, and leave the others. find(name) gives a text, None, or False for "not sure"."""
+    done, at = [], 0
+    while found := re.compile(r"\bvar\(", re.I).search(css, at):
+        level, comma = 1, None
+        for mark in re.compile("[(),]").finditer(css, found.end()):
+            level += {"(": 1, ")": -1}.get(mark[0], 0)
+            if mark[0] == "," and level == 1 and comma is None:
+                comma = mark.start()
+            if not level:
+                break
+        if level:
+            break
+        value = find(css[found.end():comma or mark.start()].strip())
+        if value is None and comma and depth < 50:
+            value = _final(css[comma + 1:mark.start()], find, depth + 1)
+        done += [css[at:found.start()], value.strip() if value else css[found.start():mark.end()]]
+        at = mark.end()
+    return "".join(done) + css[at:]
+
+
+def _final(css, find, depth=0):
+    """A value without any variable left. None if there is none, or if it grows without an end."""
+    value = _fill_in(css, find, depth)
+    return value if len(value) < 5000 and "var(" not in value.lower() else None
+
+
+def _definitions(css):
+    return {name: value.replace("!important", "").strip() for name, value in DEFINITION.findall(css)}
+
+
+def _rules(css):
+    """The selectors and contents of the rules in a style sheet, but not of those inside a block such as @media."""
+    text, at = [], 0
+    while (start := css.find("/*", at)) >= 0:
+        text.append(css[at:start])
+        at = css.find("*/", start) + 2
+        if at < 2:
+            at = len(css)
+    css = "".join(text) + css[at:]
+    level = start = 0
+    for mark in re.finditer("[{}]", css):
+        if mark[0] == "{":
+            level += 1
+            if level == 1:
+                selectors, start = css[start:mark.start()].rpartition(";")[2], mark.end()
+        elif level:
+            level -= 1
+            if not level:
+                if not selectors.lstrip().startswith("@"):
+                    yield {selector.strip() for selector in selectors.split(",")}, css[start:mark.start()]
+                start = mark.end()
+
+
+class _Variables:
+    """Resolve a custom property in the scope where it was declared."""
+
+    def __init__(self, definitions, unsure, parent=None):
+        self.definitions = definitions
+        self.unsure = unsure
+        self.parent = parent
+        self.values = {}
+        self.active = parent.active if parent is not None else []
+
+    def find(self, name):
+        if name in self.unsure or len(self.active) > 50:
+            return False
+        scope = self
+        while scope and name not in scope.definitions:
+            scope = scope.parent
+        if scope is None:
+            return None
+        if name not in scope.values:
+            key = (scope, name)
+            if key in self.active:
+                # Every member of the cycle is invalid, even if a declaration
+                # inside it provides a fallback. The caller may use its own.
+                for owner, prop in self.active[self.active.index(key):]:
+                    owner.values[prop] = None
+                return None
+            self.active.append(key)
+            value = _final(scope.definitions[name], scope.find)
+            self.active.pop()
+            scope.values.setdefault(name, value)
+        return scope.values[name]
+
+
+def _write_variables(inp, out_dir):
+    """Write the values of CSS variables into a copy of the SVG: resvg does not know them and leaves the paint black or out.
+
+    A variable that a part of the drawing changes through a class stays as it is, because that needs all rules of CSS.
+    """
+    with open(inp, "rb") as f:
+        if b"var(" not in f.read().lower():
+            return inp
+    try:
+        tree = ET.parse(inp)
+    except (ET.ParseError, LookupError, ValueError):
+        return inp      # resvg explains what is wrong
+    root = tree.getroot()
+    sheets = [element for element in root.iter() if element.tag.rpartition("}")[2] == "style" and element.text]
+    general, unsure = {}, set()
+    for sheet in sheets:
+        for selectors, css in _rules(sheet.text):
+            if selectors <= {":root", "svg"}:
+                general.update(_definitions(css))
+            else:
+                unsure |= _definitions(css).keys()
+    general.update(_definitions(root.get("style", "")))
+    if any(element.tag.rpartition("}")[2] == "use" for element in root.iter()):     # its variables reach what it refers to
+        for element in root.iter():
+            if element is not root:
+                unsure |= _definitions(element.get("style", "")).keys()
+    variables = _Variables(general, unsure)
+    changed = set()     # by the style of a part of the drawing
+    waiting = [(root, variables)]
+    while waiting:
+        element, local = waiting.pop()
+        own = _definitions(element.get("style", "")) if element is not root else {}
+        if own:
+            changed |= own.keys()
+            local = _Variables(own, unsure, local)
+        for name in STYLE_ATTRIBUTES.intersection(element.keys()):
+            css = element.get(name)
+            if name == "style":
+                # usvg stops parsing inline styles at the first custom property.
+                css = DEFINITION.sub("", css)
+            if "var(" in css.lower():
+                css = _fill_in(css, local.find)
+            element.set(name, css)
+        waiting += [(child, local) for child in element]
+    for sheet in sheets:
+        sheet.text = _fill_in(sheet.text, lambda name: False if name in changed else variables.find(name))
+    handle, out = tempfile.mkstemp(".svg", dir=out_dir)
+    with os.fdopen(handle, "wb") as f:
+        tree.write(f, encoding="utf-8")
+    return out
+
+
+def _write_utf8(inp, out_dir):
+    """Write a UTF-8 copy of an SVG that is in UTF-16 or in the encoding it declares: resvg reads only UTF-8."""
+    with open(inp, "rb") as f:
+        data = f.read()
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        encoding = "utf-16"
+    elif data.startswith((b"<\0", b"\0<")):
+        encoding = "utf-16-le" if data[0] else "utf-16-be"
+    else:
+        try:
+            data.decode("utf-8")
+            return inp      # whatever it declares, this is how it was always read
+        except UnicodeDecodeError:
+            declared = re.match(rb"<\?xml\s[^>]*?\bencoding\s*=\s*[\"']([\w.-]+)[\"']", data)
+        try:
+            encoding = codecs.lookup(declared[1].decode("ascii")).name if declared else ""
+        except LookupError:
+            return inp
+        # Only character sets. Python also registers transforms such as unicode_escape.
+        if not encoding.startswith(("iso8859-", "cp", "mac-", "koi8-", "shift_jis", "euc_", "big5", "gb")):
+            return inp
+    try:
+        text = data.decode(encoding)
+    except UnicodeDecodeError:
+        return inp          # resvg explains what is wrong
+    text = re.sub(r"\A<\?xml\s[^>]*\?>", "", text)     # UTF-8 needs no declaration
+    handle, out = tempfile.mkstemp(".svg", dir=out_dir)
+    with os.fdopen(handle, "w", encoding="utf-8", newline="") as f:
+        f.write(text)
+    return out
+
+
+@contextlib.contextmanager
+def _readable(inp, out_dir):
+    """The SVG in a form that resvg reads in full: UTF-8, with the values of CSS variables."""
+    text = _write_utf8(inp, out_dir)
+    path = text
+    try:
+        path = _write_variables(text, out_dir)
+        yield path
+    finally:
+        for copy in {text, path} - {inp}:
+            os.remove(copy)
+
+
 def render_raster(inp, s, out_dir):
     width = int(s.get("width") or 0)
     height = int(s.get("height") or 0)
     zoom = float(s.get("zoom", 1.0))
-    _check_size(inp, width, height, zoom, out_dir)
-
-    kwargs = {"svg_path": inp, "dpi": 96}  # without it, sizes in mm/in/pt are rejected
+    # Without dpi, sizes in mm/in/pt are rejected. Linked images are next to the SVG.
+    kwargs = {"dpi": 96, "resources_dir": os.path.dirname(os.path.abspath(inp))}
     if width > 0:
         kwargs["width"] = width
     if height > 0:
@@ -67,34 +323,45 @@ def render_raster(inp, s, out_dir):
     if width == 0 and height == 0 and zoom != 1.0:
         kwargs["zoom"] = zoom
 
-    png_bytes = resvg_py.svg_to_bytes(**kwargs)
+    with _readable(inp, out_dir) as drawing:
+        _check_size(drawing, width, height, zoom, out_dir)
+        png_bytes = resvg_py.svg_to_bytes(svg_path=drawing, **kwargs)
+        missing = _find_missing_linked_images(drawing, Path(inp).parent.resolve())
     out = os.path.join(out_dir, "rendered.png")
     with open(out, "wb") as f:
         f.write(png_bytes)
     w, h = _png_size(png_bytes)
-    return {"image": {"path": out, "format": "png", "props": {"width": w, "height": h, "format": "png"}}}
+    props = {"width": w, "height": h, "format": "png"}
+    if missing:
+        props["warnings"] = [f"Missing linked SVG image: {link!r}" for link in missing]
+    return {"image": {"path": out, "format": "png", "props": props}}
 
 
 def svg_normalize(inp, s, out_dir):
     indent = int(s.get("indent", 2))
     out = os.path.join(out_dir, "normalized.svg")
-    args = ["--indent", str(indent) if indent > 0 else "none", inp, out]
-    _run_usvg(args)
+    with _readable(inp, out_dir) as drawing:
+        warnings = _outline_text(drawing, out, [*_resources(inp), "--indent", str(indent) if indent > 0 else "none"])
     with open(out, encoding="utf-8") as f:
         svg = f.read()
-    return {"vector": {"path": out, "format": "svg",
-                       "props": {"paths": svg.count("<path"), "bytes": os.path.getsize(out), "format": "svg"}}}
+    props = {"paths": svg.count("<path"), "bytes": os.path.getsize(out), "format": "svg"}
+    if warnings:
+        props["warnings"] = warnings
+    return {"vector": {"path": out, "format": "svg", "props": props}}
 
 
 def text_to_path(inp, s, out_dir):
     default_font = str(s.get("default_font", "sans-serif")).strip() or "sans-serif"
     out = os.path.join(out_dir, "outlined.svg")
-    _run_usvg(["--font-family", default_font, inp, out])
+    with _readable(inp, out_dir) as drawing:
+        warnings = _outline_text(drawing, out, _resources(inp), default_font)
     with open(out, encoding="utf-8") as f:
         svg = f.read()
-    return {"vector": {"path": out, "format": "svg",
-                       "props": {"paths": svg.count("<path"), "remaining_text_nodes": svg.count("<text"),
-                                 "bytes": os.path.getsize(out), "format": "svg"}}}
+    props = {"paths": svg.count("<path"), "remaining_text_nodes": svg.count("<text"),
+             "bytes": os.path.getsize(out), "format": "svg"}
+    if warnings:
+        props["warnings"] = warnings
+    return {"vector": {"path": out, "format": "svg", "props": props}}
 
 
 HANDLERS = {

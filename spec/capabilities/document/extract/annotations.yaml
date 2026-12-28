@@ -1,0 +1,10 @@
+capability: document.extract.annotations
+version: 1.0.0
+summary: Export PDF annotations with their page, position, text, and links as JSON.
+inputs:
+  document: { type: Document, primary: true }
+outputs:
+  annotations: { type: Data, primary: true }
+settings:
+  pages: { type: string, default: '', description: "optional 1-based page list or range such as '1-2' (empty checks all pages)" }
+deterministic: true

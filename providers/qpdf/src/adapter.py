@@ -1,10 +1,14 @@
 """qpdf provider (via pikepdf / libqpdf): speaks provider-protocol@1."""
+import hashlib
 import json
+import mimetypes
 import os
 import re
 import shutil
 import sys
 import textwrap
+import unicodedata
+from pathlib import PureWindowsPath
 
 import pikepdf
 from pikepdf.form import ExtendedAppearanceStreamGenerator
@@ -91,12 +95,84 @@ def _draw_values(pdf):
                                  "Save the filled form in a PDF reader first, or use plain letters")
 
 
+# The types that offices send around. The table of the computer differs from one system to the next.
+FILE_TYPES = {".csv": "text/csv", ".json": "application/json", ".md": "text/markdown", ".xml": "text/xml",
+              ".zip": "application/zip", ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+              ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+              ".pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation"}
+ROLES = {"attachment": "/Unspecified", "source": "/Source", "data": "/Data", "supplement": "/Supplement",
+         "alternative": "/Alternative"}
+
+
+def _attachment_key(name):
+    # Match extraction on case-insensitive file systems and normalized Unicode.
+    return unicodedata.normalize("NFC", name).rstrip(" .").casefold()
+
+
+def _free_name(name, taken):
+    """The name itself, or "name (2).txt" when the PDF already holds another file called that."""
+    stem, ext = os.path.splitext(name)
+    number, free = 1, name
+    while _attachment_key(free) in taken:
+        number += 1
+        free = f"{stem} ({number}){ext}"
+    return free
+
+
+def attach(inp, s, out_dir, file):
+    out = os.path.join(out_dir, "document.pdf")
+    extra = s.get("extra_files", "")
+    if isinstance(extra, str):  # direct provider calls use the public, comma-separated setting
+        extra = [part.strip().strip('"') for part in extra.split(",") if part.strip()]
+    paths = [file, *extra]
+    names = s.get("_input_names", [])[1:]
+    if len(names) != len(paths):
+        names = [os.path.basename(path) for path in paths]
+    missing = [path for path in paths if not os.path.isfile(path)]
+    if missing:
+        raise ValueError(f"these files to attach do not exist: {', '.join(missing)}")
+    role = pikepdf.Name(ROLES[str(s.get("role", "attachment"))])
+    with _open(inp) as pdf:
+        held = {(_attachment_key(name), hashlib.sha256(spec.get_file().read_bytes()).digest()): name
+                for name, spec in pdf.attachments.items()}
+        taken = {"manifest.json", *(_attachment_key(name) for name in pdf.attachments)}
+        added, skipped = [], []
+        for path, original in zip(paths, names, strict=True):
+            if (not original or re.search(r'[/\\:<>"|?*\x00-\x1f\x7f]', original)
+                    or original.endswith((" ", ".")) or PureWindowsPath(original).is_reserved()):
+                raise ValueError(f"rename {original!r} so it can be extracted on any platform")
+            with open(path, "rb") as f:
+                data = f.read()
+            mark = hashlib.sha256(data).digest()
+            key = (_attachment_key(original), mark)
+            if key in held:
+                skipped.append(held[key])
+                continue
+            name = _free_name(original, taken)
+            kind = FILE_TYPES.get(os.path.splitext(name)[1].lower()) or mimetypes.guess_type(name)[0]
+            spec = pikepdf.AttachedFileSpec(pdf, data, filename=name, description=str(s.get("description", "")),
+                                            mime_type=kind or "application/octet-stream", relationship=role)
+            pdf.attachments[name] = spec          # also lists it in /AF, where archive and invoice programs look
+            taken.add(_attachment_key(name))
+            held[key] = name
+            held[_attachment_key(name), mark] = name
+            added.append(name)
+        if s.get("open_panel", False):
+            pdf.Root.PageMode = pikepdf.Name.UseAttachments
+        # Files inside a PDF need version 1.7 for their role.
+        pdf.save(out, deterministic_id=True, min_version="1.7")
+        pages, total = len(pdf.pages), len(pdf.attachments)
+    return {"document": {"path": out, "format": "pdf", "props": {
+        "pages": pages, "attached": added, "already_attached": skipped, "attachments": total,
+        "bytes": os.path.getsize(out)}}}
+
+
 def repair(inp, s, out_dir):
     linearize = bool(s.get("linearize", True))
     out = os.path.join(out_dir, "repaired.pdf")
     with _open(inp) as pdf:
         pages = len(pdf.pages)
-        pdf.save(out, linearize=linearize, fix_metadata_version=True)
+        pdf.save(out, linearize=linearize, fix_metadata_version=True, deterministic_id=True)
     return {"document": {"path": out, "format": "pdf",
                          "props": {"pages": pages, "linearized": linearize, "bytes": os.path.getsize(out)}}}
 
@@ -107,7 +183,7 @@ def flatten(inp, s, out_dir):
         pages = len(pdf.pages)
         _draw_values(pdf)
         pdf.flatten_annotations("all")
-        pdf.save(out)
+        pdf.save(out, deterministic_id=True)
     return {"document": {"path": out, "format": "pdf",
                          "props": {"pages": pages, "flattened": True, "bytes": os.path.getsize(out)}}}
 
@@ -130,7 +206,7 @@ def decrypt(inp, s, out_dir):
     with pdf:
         pages, locked = len(pdf.pages), pdf.is_encrypted
         if locked:
-            pdf.save(out)  # saving drops the encryption
+            pdf.save(out, deterministic_id=True)  # saving drops the encryption
     if not locked:
         shutil.copyfile(inp, out)
     return {"document": {"path": out, "format": "pdf",
@@ -138,10 +214,136 @@ def decrypt(inp, s, out_dir):
                                    "was_encrypted": locked}}}
 
 
+def _selected_pages(spec, total):
+    raw = str(spec or "").strip()
+    if not raw:
+        return list(range(total))
+    picked = set()
+    for part in raw.split(","):
+        part = part.strip().lower()
+        if part in ("odd", "even"):
+            picked.update(range(0 if part == "odd" else 1, total, 2))
+            continue
+        if re.fullmatch(r"\d+", part):
+            start = end = int(part)
+        elif re.fullmatch(r"\d+-\d+", part):
+            start, end = map(int, part.split("-"))
+        else:
+            raise ValueError(f"invalid page selection {part!r}")
+        if start < 1 or end < start or end > total:
+            raise ValueError(f"invalid page selection {part!r} (PDF has {total} pages)")
+        picked.update(range(start - 1, end))
+    return sorted(picked)
+
+
+def crop(inp, s, out_dir):
+    out = os.path.join(out_dir, "cropped.pdf")
+    left, bottom = float(s.get("left", 0)), float(s.get("bottom", 0))
+    right, top = float(s.get("right", 0)), float(s.get("top", 0))
+    with _open(inp) as pdf:
+        selected = _selected_pages(s.get("pages", ""), len(pdf.pages))
+        if not selected:
+            raise ValueError("page selection does not match any pages")
+        for index in selected:
+            page = pdf.pages[index]
+            box = page.MediaBox
+            x0, y0, x1, y1 = map(float, box)
+            page_right = right or x1 - x0
+            page_top = top or y1 - y0
+            if page_right <= left or page_top <= bottom:
+                raise ValueError("crop rectangle must have right greater than left and top greater than bottom")
+            if page_right > x1 - x0 or page_top > y1 - y0:
+                raise ValueError(f"crop rectangle exceeds page {index + 1}")
+            page.CropBox = [x0 + left, y0 + bottom, x0 + page_right, y0 + page_top]
+        pdf.save(out, deterministic_id=True)
+        count = len(pdf.pages)
+    return {"document": {"path": out, "format": "pdf",
+                         "props": {"pages": count, "cropped_pages": len(selected), "bytes": os.path.getsize(out)}}}
+
+
+def letterhead(inp, s, out_dir, letterhead):
+    out = os.path.join(out_dir, "document.pdf")
+    following, on_top = str(s.get("following_pages", "auto")), str(s.get("placement", "behind")) == "on-top"
+    with _open(inp) as pdf, _open(letterhead) as paper:
+        if not len(paper.pages):
+            raise ValueError("the letterhead PDF has no pages")
+        if following == "second" and len(paper.pages) < 2:
+            raise ValueError("the letterhead has only one page. Add a second page for the following pages, "
+                             "or choose auto, same or plain")
+        if paper.Root.get("/AcroForm", {}).get("/Fields"):
+            paper.flatten_annotations("all")
+        chosen = _selected_pages(s.get("pages", ""), len(pdf.pages))
+        if not chosen:
+            raise ValueError("page selection does not match any pages")
+        # One copy of each design is shared by all pages, so a long document hardly grows.
+        designs = [pdf.copy_foreign(page.as_form_xobject()) for page in list(paper.pages)[:2]]
+        # Pages can share one list of resources, so each design has its own name, unused in this document.
+        used = {name for page in pdf.pages for name in page.resources.get("/XObject", {}).keys()}
+        free = (f"/Letterhead{n}" for n in range(1, len(used) + 3) if f"/Letterhead{n}" not in used)
+        designs = [(design, pikepdf.Name(name)) for design, name in zip(designs, free)]
+        rest = None if following == "plain" else designs[0 if following == "same" else -1]
+        stamped = 0
+        for place, index in enumerate(chosen):
+            design = designs[0] if place == 0 else rest
+            if design is None:
+                break
+            page = pdf.pages[index]
+            # Keep the shape of the design and centre it, when Letter paper meets A4.
+            name = page.add_resource(design[0], pikepdf.Name.XObject, design[1])
+            placed = page.calc_form_xobject_placement(design[0], name, pikepdf.Rectangle(page.cropbox))
+            page.contents_add(b"q\n", prepend=True)       # what the page itself sets up must not move the design
+            page.contents_add(b"\nQ\n")
+            page.contents_add(placed, prepend=not on_top)
+            stamped += 1
+        pdf.save(out, deterministic_id=True)
+        count = len(pdf.pages)
+    return {"document": {"path": out, "format": "pdf", "props": {
+        "pages": count, "pages_with_letterhead": stamped, "bytes": os.path.getsize(out)}}}
+
+
+def extract_annotations(inp, s, out_dir):
+    out = os.path.join(out_dir, "annotations.json")
+    annotations = []
+    with _open(inp) as pdf:
+        pages = _selected_pages(s.get("pages", ""), len(pdf.pages))
+        page_numbers = {page.obj.objgen: i for i, page in enumerate(pdf.pages, 1)}
+        for page_index in pages:
+            page = pdf.pages[page_index]
+            for annot in page.obj.get("/Annots", []):
+                item = {"page": page_index + 1,
+                        "type": str(annot.get("/Subtype", "")).lstrip("/"),
+                        "rect": [float(v) for v in annot.get("/Rect", [])]}
+                for key, name in (("contents", "/Contents"), ("title", "/T"), ("name", "/NM")):
+                    value = annot.get(name)
+                    if isinstance(value, pikepdf.String):
+                        item[key] = str(value)
+                action = annot.get("/A")
+                if action and str(action.get("/S", "")) == "/URI":
+                    item["uri"] = str(action.get("/URI", ""))
+                destination = annot.get("/Dest")
+                if action and str(action.get("/S", "")) == "/GoTo":
+                    destination = action.get("/D")
+                if isinstance(destination, (pikepdf.Name, pikepdf.String)):
+                    item["destination"] = {"name": str(destination)}
+                elif isinstance(destination, pikepdf.Array) and len(destination):
+                    target = page_numbers.get(getattr(destination[0], "objgen", None))
+                    if target:
+                        item["destination"] = {"page": target}
+                annotations.append(item)
+    with open(out, "w", encoding="utf-8") as f:
+        json.dump({"annotation_count": len(annotations), "annotations": annotations}, f, ensure_ascii=False, indent=2)
+    return {"annotations": {"path": out, "format": "json",
+                            "props": {"annotation_count": len(annotations), "bytes": os.path.getsize(out)}}}
+
+
 HANDLERS = {
+    "document.pdf.attach": attach,
     "document.pdf.repair": repair,
     "document.pdf.flatten": flatten,
     "document.pdf.decrypt": decrypt,
+    "document.pdf.crop": crop,
+    "document.pdf.letterhead": letterhead,
+    "document.extract.annotations": extract_annotations,
 }
 
 
@@ -149,8 +351,9 @@ def invoke(params):
     cap = params["capability"].split("@")[0]
     if cap not in HANDLERS:
         raise LookupError(cap)
+    others = {name: item["path"] for name, item in params["inputs"].items() if name != "document"}
     return {"outputs": HANDLERS[cap](params["inputs"]["document"]["path"],
-                                     params.get("settings") or {}, params["output_dir"])}
+                                     params.get("settings") or {}, params["output_dir"], **others)}
 
 
 def describe(_params):

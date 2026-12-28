@@ -48,6 +48,26 @@ class HarfBuzzTests(unittest.TestCase):
             data = json.load(f)
         self.assertEqual(len(data["glyphs"]), 2)
 
+    def test_names_letters_that_the_font_lacks(self):
+        for text, missing in (("ABC", ""), ("A\u0301", "\u0301"), ("A\u00e9B\u4e2d\u00e9", "\u00e9\u4e2d")):
+            for cap in ("font.shape.measure@1", "font.shape.text@1"):
+                with self.subTest(text=text, cap=cap):
+                    reply = self.call({"method": "invoke", "params": {
+                        "capability": cap, "settings": {"text": text},
+                        "inputs": {"font": {"path": FONT}}, "output_dir": self.tmp}})[0]
+                    (output,) = reply["result"]["outputs"].values()
+                    with open(output["path"], encoding="utf-8") as f:
+                        self.assertEqual(json.load(f)["missing_characters"], missing)
+
+    def test_collections_are_not_measured_by_their_first_font(self):
+        path = os.path.join(self.tmp, "family.ttc")
+        with open(FONT, "rb") as f, open(path, "wb") as out:
+            out.write(b"ttcf\0\1\0\0" + struct.pack(">II", 1, 16) + f.read())
+        reply = self.call({"method": "invoke", "params": {
+            "capability": "font.shape.measure@1", "settings": {"text": "A"},
+            "inputs": {"font": {"path": path}}, "output_dir": self.tmp}})[0]
+        self.assertIn("collection of 1 fonts", reply["error"]["message"])
+
     def test_empty_text_and_unreadable_font(self):
         empty, invalid = self.call(*({"method": "invoke", "params": {
             "capability": "font.shape.measure@1", "settings": {"text": text},
@@ -150,6 +170,35 @@ class HarfBuzzTests(unittest.TestCase):
         for response, (settings, message) in zip(responses, cases):
             with self.subTest(settings=settings):
                 self.assertIn(message, response["error"]["message"])
+
+    def test_shaping_detects_the_direction_only_when_asked(self):
+        def shaped(text, **settings):
+            replies = self.call(*({"method": "invoke", "params": {
+                "capability": capability, "settings": {"text": text, **settings},
+                "inputs": {"font": {"path": FONT}}, "output_dir": self.tmp}}
+                for capability in ("font.shape.text@1", "font.shape.measure@1")))
+            data = []
+            for reply in replies:
+                with open(next(iter(reply["result"]["outputs"].values()))["path"], encoding="utf-8") as f:
+                    data.append(json.load(f))
+            self.assertEqual((data[0]["direction"], data[0]["width"]), (data[1]["direction"], data[1]["width"]))
+            return data[0]["direction"], [glyph["cluster"] for glyph in data[0]["glyphs"]]
+
+        cases = [("Hello", "ltr"), ("123", "ltr"), ("", "ltr"), (" - ", "ltr"), ("۱۲۳", "ltr"), ("١٢", "ltr"),
+                 ("欢迎", "ltr"), ("سلام", "rtl"), ("שלום", "rtl"), ("(سلام!)", "rtl"), ("؟!", "ltr"),
+                 ("سلام ٫", "rtl"), ("سلام 2026", "ltr"), ("سلام ٢٠٢٦", "ltr"), ("سلام ۲۰۲۶", "ltr"),
+                 ("سلام Hi", "ltr"), ("سلام 欢迎", "ltr")]
+        for text, direction in cases:
+            with self.subTest(text=text):
+                default = shaped(text)
+                self.assertEqual(default, shaped(text, direction="ltr"))
+                self.assertEqual(default[0], "ltr")
+                detected, order = shaped(text, direction="auto")
+                self.assertEqual((detected, order), shaped(text, direction=direction))
+                self.assertEqual(detected, direction)
+                self.assertEqual(order, sorted(order, reverse=direction == "rtl"))
+        self.assertEqual(shaped("\u0633\u0644", direction="ltr"), ("ltr", [0, 1]))
+        self.assertEqual(shaped("Hi", direction="rtl"), ("rtl", [1, 0]))
 
 
 if __name__ == "__main__":

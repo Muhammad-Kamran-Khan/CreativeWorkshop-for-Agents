@@ -59,6 +59,55 @@ test("common tasks find the intended utility", () => {
   })) assert.equal(CWSearch.search(index, query)[0]?.item.id, id, query);
 });
 
+test("search distinguishes reading, creating and editing the same kind of file", () => {
+  for (const [query, id] of Object.entries({
+    "scan a QR code": "image.analyze.codes",
+    "read QR code": "image.analyze.codes",
+    "decode a barcode": "image.analyze.codes",
+    "scan barcode": "image.analyze.codes",
+    "generate QR code": "design.code.qr",
+    "create a barcode": "design.code.barcode",
+    "scan PDF": "document.ocr.searchable-pdf",
+    "detect duplicate photos": "image.analyze.duplicates",
+    "remove duplicate photos": "image.organize.deduplicate",
+    "caption my video": "video.subtitle.generate",
+    "add captions to a video": "video.subtitle.add-track",
+    "convert subtitles": "video.subtitle.convert",
+    "sync subtitles with video": "video.subtitle.sync",
+    "remove background from video": "video.segment.remove-background",
+    "separate vocals": "audio.separate.vocals",
+    "combine fonts": "font.merge.combine",
+    "fix contrast": "color.accessibility.fix-contrast",
+    "laser cut layers": "3d.format.slices",
+    "PDF letterhead": "document.pdf.letterhead",
+    "attach files to PDF": "document.pdf.attach",
+    "review PDF content": "document.review.pdf-content-kit",
+    "prepare audio for editing": "audio.production.edit-handoff-kit",
+    "match colors between photos": "image.color.match",
+    "photo to 3D relief": "image.convert.relief",
+    "clean plate": "image.composite.clean-plate",
+    "HDR photos": "image.composite.merge-exposures",
+    "green screen": "video.composite.green-screen",
+    "clean up video": "video.restore.clean-up",
+    "add video chapters": "video.timeline.chapters",
+    "freeze frame": "video.timeline.freeze-frame",
+    "reverse video": "video.timeline.reverse",
+    "slow motion": "video.timeline.slow-motion",
+    "flatten 360 video": "video.transform.flatten-360",
+    "chroma key": "video.composite.green-screen",
+    "boomerang video": "video.timeline.reverse",
+    "check file type": "media.probe.file-type",
+    "split 3D model": "3d.mesh.split-parts",
+    "compress 3D model": "3d.format.compress",
+    "optimize 3D model": "3d.format.optimize",
+    "SVG to embroidery": "vector.convert.embroidery",
+    "pack texture channels": "material.texture.channel-pack",
+  })) {
+    assert.equal(CWSearch.search(index, query)[0]?.item.id, id, query);
+    assert.equal(CWSearch.search(index, query, u => u.status === "working")[0]?.item.id, id, query);
+  }
+});
+
 test("status filtering never leaks a result from another status", () => {
   const nonWorking = utilities.find(u => u.status !== "working");
   assert.ok(nonWorking, "expected at least one non-working utility in catalog");
@@ -142,13 +191,38 @@ test("every page can be told apart in search results and link previews", () => {
       seen.set(value, file);
     }
     assert.equal(html.match(/<h1[ >]/g).length, 1, file);
-    if (!file.startsWith("jobs/")) continue;
     for (const [property, content] of Object.entries({ title, description, url: canonical })) {
       assert.ok(html.includes(`<meta property="og:${property}" content="${content}">`), `${file} og:${property}`);
     }
     assert.match(html, /<meta property="og:image" content="https:/);
     assert.ok(title.length <= 70 && description.length <= 165, `${file} is cut short in results`);
-    assert.doesNotMatch(html, /<script|\u2014|\{\{/, file);
+    const theme = `<script src="${file.startsWith("jobs/") ? "../" : ""}theme.js"></script>`;
+    assert.ok(html.includes(theme) && html.indexOf(theme) < html.indexOf('rel="stylesheet"'), file);
+    assert.equal(html.match(/id="theme"/g)?.length, 1);
+    if (file !== "index.html") assert.doesNotMatch(html.replace(theme, ""), /<script|\u2014|\{\{/, file);
+  }
+});
+
+test("the static catalog, guide links and plain text directory agree", () => {
+  const home = read("index.html");
+  const info = JSON.parse(home.match(/<script type="application\/ld\+json">([^]*?)<\/script>/)[1]);
+  assert.equal(info.url, SITE);
+  assert.equal(info.name, "CreativeWorkshop");
+  assert.ok(home.includes('id="' + new URL(info["@id"]).hash.slice(1) + '"'));
+  assert.match(home, /CreativeWorkshop is a free, open-source toolkit/);
+  const directory = read("llms.txt");
+  const reference = articles(read("reference.html"));
+  assert.ok(directory.includes("(" + SITE + "reference.html)"));
+  const guides = jobFiles().filter(file => file !== "jobs/index.html");
+  const listed = [...directory.matchAll(/\]\((https:[^)]+\/jobs\/[^)]+)\)/g)].map(m => m[1]);
+  assert.deepEqual(listed.sort(), guides.map(file => SITE + file).sort());
+  for (const file of guides) {
+    const html = read(file);
+    assert.ok(html.includes('itemtype="https://schema.org/TechArticle" itemid="' + SITE + file + '"'), file);
+    assert.match(html, /<p itemprop="description">[^<]+/);
+    for (const id of articles(html).keys()) {
+      assert.ok(reference.get(id).includes('href="' + file + '"'), id);
+    }
   }
 });
 

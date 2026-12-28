@@ -1,0 +1,25 @@
+capability: image.color.match
+version: 1.0.0
+summary: Give a photo the colours and mood of another picture, so that a series of photos looks like one set.
+inputs:
+  image: { type: Image, primary: true, description: "the photo to change" }
+  reference: { type: Image, description: "the picture whose colours you like, of any size and subject" }
+outputs:
+  image: { type: Image, primary: true, description: "8-bit PNG at the original size, with the colours of the reference" }
+settings:
+  method:
+    type: string
+    enum: [balanced, exact]
+    default: balanced
+    description: "balanced shifts all colours together and stays natural; exact copies how often every shade appears, for photos of the same thing"
+  strength:
+    type: number
+    minimum: 0
+    maximum: 1
+    default: 1
+    description: "how far to go, from 0 (unchanged) to 1 (all the way)"
+  keep_brightness:
+    type: boolean
+    default: false
+    description: "change only the colours and leave light and shadow as they are"
+deterministic: true

@@ -1,0 +1,14 @@
+recipe: video.reference.director-kit
+version: 1.0.0
+summary: "Review a video’s editing, color and sound with three reports and a contact sheet."
+inputs: { clip: Video }
+outputs:
+  edit-blueprint: { type: Data, from: $edit }
+  color-look: { type: Archive, from: $look }
+  sound-blueprint: { type: Data, from: $sound }
+  storyboard: { type: Image, from: $sheet }
+steps:
+  edit: { use: video.analyze.edit-blueprint, in: $inputs.clip }
+  look: { use: video.analyze.color-look-blueprint, in: $inputs.clip }
+  sound: { use: video.analyze.sound-blueprint, in: $inputs.clip }
+  sheet: { use: video.frames.contact-sheet, in: $inputs.clip, with: {"columns":4,"rows":3,"tile_width":320} }

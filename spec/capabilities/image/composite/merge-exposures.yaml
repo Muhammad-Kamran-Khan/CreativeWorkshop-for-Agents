@@ -1,0 +1,30 @@
+capability: image.composite.merge-exposures
+version: 1.0.0
+summary: Merge dark and bright photos of one view into a single picture with detail in both the sky and the shadows (HDR look).
+inputs:
+  image: { type: Image, primary: true, description: "one photo of the view; the order does not matter" }
+  following: { type: Image, description: "the same view, taken darker or brighter, with matching dimensions and color profile" }
+outputs:
+  image: { type: Image, primary: true, description: "an ordinary picture that needs no HDR screen" }
+settings:
+  extra_images:
+    type: string
+    default: ""
+    description: "comma-separated paths to more exposures of the same view; three to five photos work best"
+  align:
+    type: boolean
+    default: true
+    description: "line up photos taken by hand and trim the edges they do not share; turn off for a tripod to keep the full size"
+  contrast:
+    type: number
+    minimum: 0
+    maximum: 2
+    default: 1
+    description: "how much to prefer the photo with the clearest detail at each place"
+  color:
+    type: number
+    minimum: 0
+    maximum: 2
+    default: 1
+    description: "how much to prefer the photo with the strongest colours at each place"
+deterministic: true

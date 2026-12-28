@@ -1,3 +1,7 @@
+<!-- CreativeWorkshop allows 10 new PRs per person per day. The count resets at 00:00 UTC.
+Group related changes together. From your 11th PR, accepted work goes into a batch with no OSS Hub points.
+https://github.com/imagine-art/CreativeWorkshop-for-Agents/blob/main/CONTRIBUTING.md#daily-pull-request-limit -->
+
 ## What this adds
 
 <!-- One or two sentences. Which utility, tool, recipe or fix? -->

@@ -1,5 +1,6 @@
 """pdfcpu provider: speaks provider-protocol@1 via the single prebuilt pdfcpu binary."""
 import json
+import math
 import os
 import re
 import shutil
@@ -51,7 +52,31 @@ def _page_count(path, out_dir):
         return None
 
 
-def _doc_out(path, out_dir, extra=None):
+def _dates(source):
+    with pikepdf.open(source) as pdf:
+        return {key: bytes(pdf.docinfo[key]) for key in ("/CreationDate", "/ModDate")
+                if isinstance(pdf.docinfo.get(key), pikepdf.String)}
+
+
+def _finish_pdf(path, dates, titles=None):
+    """Replace pdfcpu's clock-based dates and file ID on edited, unencrypted PDFs."""
+    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
+        if titles is not None:
+            _relabel_merged_bookmarks(pdf, titles)
+        for key in ("/CreationDate", "/ModDate"):
+            if key in dates:
+                pdf.docinfo[key] = pikepdf.String(dates[key])
+            elif key in pdf.docinfo:
+                del pdf.docinfo[key]
+        if "/ID" in pdf.trailer:
+            del pdf.trailer["/ID"]
+        # Traverse the page tree instead of retaining pdfcpu's variable object stream order.
+        pdf.save(deterministic_id=True, object_stream_mode=pikepdf.ObjectStreamMode.disable)
+
+
+def _doc_out(path, out_dir, extra=None, *, source=None, titles=None):
+    if source is not None:
+        _finish_pdf(path, _dates(source), titles)
     props = {"format": "pdf", "bytes": os.path.getsize(path)}
     pages = _page_count(path, out_dir)
     if pages is not None:
@@ -90,11 +115,60 @@ def _keep_percents(text):
     return re.sub(r"%+(?![%pP])", r"\g<0>%", text)
 
 
+def _run_on_pages(args, pages, out_dir):
+    """Run a command on the chosen pages, and explain a selection that pdfcpu cannot read."""
+    try:
+        return _run(args, out_dir)
+    except RuntimeError as exc:
+        if re.search(r"page selection|selectedPages problem", str(exc)):
+            raise ValueError(f"cannot read the page selection {pages!r}. Write pages and ranges with commas, "
+                             "such as 1,3-5. 4- means page 4 to the end, l means the last page, "
+                             "and odd or even work too") from exc
+        raise
+
+
+def _chosen_pages(value):
+    pages = _pages(value)
+    if not pages:
+        raise ValueError("no page is chosen. Write pages and ranges with commas, such as 1,3-5")
+    return pages
+
+
+def _page_sizes(inp, out_dir):
+    """The different page sizes in a PDF, as (width, height) in points."""
+    info = _run(["info", "-j", "--", inp], out_dir)
+    sizes = json.loads(info[info.index("{"):])["infos"][0]["pageSizes"]
+    return list(dict.fromkeys((size["width"], size["height"]) for size in sizes))
+
+
+def _stamp_boxes(text, desc, sizes, out_dir):
+    """Try a stamp on empty pages of these sizes. Returns the width and height of its box on each."""
+    with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
+        empty, stamped = os.path.join(tmp, "empty.pdf"), os.path.join(tmp, "stamped.pdf")
+        with pikepdf.new() as pdf:
+            for size in sizes:
+                pdf.add_blank_page(page_size=size)
+            pdf.save(empty)
+        _run(["stamp", "add", "--mode", "text", "--", _keep_percents(text), desc, empty, stamped], out_dir)
+        boxes = []
+        with pikepdf.open(stamped) as pdf:
+            for page in pdf.pages:
+                x0, y0, x1, y1 = (float(n) for n in next(iter(page.obj.Resources.XObject.values())).BBox)
+                boxes.append((x1 - x0, y1 - y0))
+        return boxes
+
+
 def delete_pages(inp, s, out_dir):
-    pages = _pages(s.get("pages", "2"))
+    pages = _chosen_pages(s.get("pages", "2"))
     out = os.path.join(out_dir, "document.pdf")
-    _run(["pages", "remove", "--pages", pages, "--", inp, out], out_dir)
-    result = _doc_out(out, out_dir)
+    try:
+        _run_on_pages(["pages", "remove", "--pages", pages, "--", inp, out], pages, out_dir)
+    except RuntimeError as exc:
+        if "no pages remaining" in str(exc):
+            raise ValueError(f"page selection {pages!r} is the whole PDF, and a PDF needs at least one page. "
+                             "Leave out a page that you want to keep") from exc
+        raise
+    result = _doc_out(out, out_dir, source=inp)
     remaining = result["document"]["props"].get("pages")
     if remaining is not None and remaining == _page_count(inp, out_dir):
         raise ValueError(f"page selection {pages!r} matches no page in this PDF")
@@ -102,18 +176,18 @@ def delete_pages(inp, s, out_dir):
 
 
 def extract_pages(inp, s, out_dir):
-    pages = _pages(s.get("pages", "1"))
+    pages = _chosen_pages(s.get("pages", "1"))
     out = os.path.join(out_dir, "document.pdf")
-    _run(["trim", "--pages", pages, "--", inp, out], out_dir)
+    _run_on_pages(["trim", "--pages", pages, "--", inp, out], pages, out_dir)
     if os.path.getsize(out) == 0:  # pdfcpu exits 0 when no page matches
         raise ValueError(f"page selection {pages!r} matches no page in this PDF")
-    return _doc_out(out, out_dir)
+    return _doc_out(out, out_dir, source=inp)
 
 
 def _require_match(inp, pages, out_dir):
     """Some commands exit 0 when no page matches; trim writes an empty file for the same selection."""
     probe = os.path.join(out_dir, "selection.pdf")
-    _run(["trim", "--pages", pages, "--", inp, probe], out_dir)
+    _run_on_pages(["trim", "--pages", pages, "--", inp, probe], pages, out_dir)
     matched = os.path.getsize(probe)
     os.remove(probe)
     if not matched:
@@ -130,7 +204,7 @@ def rotate(inp, s, out_dir):
         args += ["--pages", pages]
     args += ["--", inp, deg, out]
     _run(args, out_dir)
-    return _doc_out(out, out_dir)
+    return _doc_out(out, out_dir, source=inp)
 
 
 def encrypt(inp, s, out_dir):
@@ -146,9 +220,23 @@ def page_numbers(inp, s, out_dir):
     pos = str(s.get("position", "bc"))
     out = os.path.join(out_dir, "document.pdf")
     _require_font_chars(fmt)
-    desc = f"pos:{pos}, rot:0, scale:0.4 rel, points:10, margins:12"
+    with pikepdf.open(inp) as pdf:
+        total = len(pdf.pages)
+    sizes = _page_sizes(inp, out_dir)
+    # 10 points suit a page as wide as A4. Large pages, such as slides, are looked at from further away.
+    # A single size must fit even the smallest page in a mixed document.
+    narrow = min(min(size) for size in sizes)
+    points = max(6, round(10 * narrow / 595))
+    desc = "pos:{}, rot:0, scale:1 abs, points:{}, margins:12"
+    longest = re.sub("%[pP]", str(total), fmt)
+    boxes = _stamp_boxes(longest, desc.format(pos, points), sizes, out_dir)
+    share = max((length - 24) / max(limit - 24, 1) for box, size in zip(boxes, sizes)
+                for length, limit in zip(box, size))      # 24 for the margins
+    if share > 1:       # a long text gets smaller, so that it stays on the page
+        points = max(1, math.floor(points / share))
+    desc = desc.format(pos, points)
     _run(["stamp", "add", "--mode", "text", "--", _keep_percents(fmt), desc, inp, out], out_dir)
-    return _doc_out(out, out_dir)
+    return _doc_out(out, out_dir, source=inp)
 
 
 def watermark(inp, s, out_dir):
@@ -160,12 +248,18 @@ def watermark(inp, s, out_dir):
     out = os.path.join(out_dir, "document.pdf")
     _require_font_chars(text)
     # scale is a share of the page width: shrink it on wide pages so the slanted text stays on the page
-    info = _run(["info", "-j", "--", inp], out_dir)
-    sizes = json.loads(info[info.index("{"):])["infos"][0]["pageSizes"]
-    scale = min([0.7] + [size["height"] / size["width"] for size in sizes])
-    desc = f"op:{opacity:.2f}, scale:{scale:.2f} rel, rot:35"
+    sizes = _page_sizes(inp, out_dir)
+    scale = min([0.7] + [height / width for width, height in sizes])
+    desc = "op:{:.2f}, scale:{:.3g} rel, rot:35"
+    # A short text or one with several rows is as wide as others, but much higher.
+    cos, sin = math.cos(math.radians(35)), math.sin(math.radians(35))
+    boxes = _stamp_boxes(text, desc.format(opacity, scale), sizes, out_dir)
+    over = max(max((w * cos + h * sin) / width, (w * sin + h * cos) / height) for (w, h), (width, height) in zip(boxes, sizes))
+    if over > 1:
+        scale *= 0.98 / over
+    desc = desc.format(opacity, scale)
     _run([cmd, "add", "--mode", "text", "--", _keep_percents(text), desc, inp, out], out_dir)
-    return _doc_out(out, out_dir)
+    return _doc_out(out, out_dir, source=inp)
 
 
 def read_form(inp, s, out_dir):
@@ -213,6 +307,10 @@ def pdf_split(inp, s, out_dir):
     try:
         _run(["split", "--", inp, stage, str(span)], out_dir)
         out = os.path.join(out_dir, "split-pages.zip")
+        dates = _dates(inp)
+        for name in os.listdir(stage):
+            if name.lower().endswith(".pdf"):
+                _finish_pdf(os.path.join(stage, name), dates)
         files = _pack_zip(stage, out, {"span": span})
     finally:
         shutil.rmtree(stage, ignore_errors=True)
@@ -280,23 +378,21 @@ def _split_paths(value):
     return paths
 
 
-def _relabel_merged_bookmarks(path, titles):
-    """Change just the top-level titles. Keep every nested outline and destination as created by the merger."""
-    with pikepdf.open(path, allow_overwriting_input=True) as pdf:
-        item = pdf.Root.get("/Outlines", {}).get("/First")
-        reserved, counts = set(titles), {}
-        for title in titles:
-            if item is None:
-                raise ValueError("the merged document has fewer bookmarks than input files")
-            count = counts.get(title, 0) + 1
-            while count > 1 and f"{title} ({count})" in reserved:
-                count += 1
-            counts[title] = count
-            item.Title = title if count == 1 else f"{title} ({count})"
-            item = item.get("/Next")
-        if item is not None:
-            raise ValueError("the merged document has more bookmarks than input files")
-        pdf.save(deterministic_id=True)
+def _relabel_merged_bookmarks(pdf, titles):
+    """Keep nested outlines and destinations as created by the merger."""
+    item = pdf.Root.get("/Outlines", {}).get("/First")
+    reserved, counts = set(titles), {}
+    for title in titles:
+        if item is None:
+            raise ValueError("the merged document has fewer bookmarks than input files")
+        count = counts.get(title, 0) + 1
+        while count > 1 and f"{title} ({count})" in reserved:
+            count += 1
+        counts[title] = count
+        item.Title = title if count == 1 else f"{title} ({count})"
+        item = item.get("/Next")
+    if item is not None:
+        raise ValueError("the merged document has more bookmarks than input files")
 
 
 def pdf_merge(inp, s, out_dir):
@@ -315,10 +411,81 @@ def pdf_merge(inp, s, out_dir):
         args.append("--divider")
     args += ["--", out] + sources
     _run(args, out_dir)
+    titles = None
     if s.get("bookmarks", True):
         titles = s.get("_bookmark_titles") or [os.path.splitext(os.path.basename(p))[0] for p in sources]
-        _relabel_merged_bookmarks(out, titles)
-    return _doc_out(out, out_dir, {"merged_files": len(sources)})
+    return _doc_out(out, out_dir, {"merged_files": len(sources)}, source=inp, titles=titles)
+
+
+PAPER = {"a3": (297, 420), "a4": (210, 297), "a5": (148, 210), "a6": (105, 148),
+         "letter": (215.9, 279.4), "legal": (215.9, 355.6), "tabloid": (279.4, 431.8)}      # millimetres
+
+
+def _shown_size(page):
+    """Width and height of a page as readers show it, in points."""
+    left, bottom, right, top = (float(n) for n in page.cropbox)
+    wide, high = abs(right - left), abs(top - bottom)
+    node = page.obj
+    while "/Rotate" not in node and "/Parent" in node:      # a whole file can be turned at once
+        node = node["/Parent"]
+    return (high, wide) if int(node.get("/Rotate", 0)) % 180 else (wide, high)
+
+
+def _selected_numbers(inp, pages, count, out_dir):
+    if not pages:
+        return range(1, count + 1)
+    # Use the same page selector as resize. The JSON keys are one-based page numbers.
+    info = _run_on_pages(["info", "-j", "--pages", pages, "--", inp], pages, out_dir)
+    boundaries = json.loads(info[info.index("{"):])["infos"][0].get("pageBoundaries")
+    if not boundaries:
+        raise ValueError(f"page selection {pages!r} matches no page in this PDF")
+    return sorted(map(int, boundaries))
+
+
+def resize_pages(inp, s, out_dir):
+    size, pages = str(s.get("size", "a4")), _pages(s.get("pages", ""))
+    orientation, turn = str(s.get("orientation", "keep")), bool(s.get("turn", False))
+    paper = PAPER.get(size) or (float(s.get("width", 0)), float(s.get("height", 0)))
+    if min(paper) <= 0:
+        raise ValueError("a custom size needs both width and height in millimetres")
+    short, long = sorted(side * 72 / 25.4 for side in paper)
+    with pikepdf.open(inp) as pdf:
+        before = [_shown_size(page) for page in pdf.pages]
+    if not before:
+        raise ValueError("this PDF has no pages to resize")
+    chosen = _selected_numbers(inp, pages, len(before), out_dir)
+
+    def run(source, target, across, up, selection, rotate):
+        description = f"dimensions:{across:.3f} {up:.3f}, enforce:on, rotate:{'on' if rotate else 'off'}"
+        args = ["resize", *(["--pages", selection] if selection else []), "--", description, source, target]
+        _run_on_pages(args, selection, out_dir)
+
+    out = os.path.join(out_dir, "document.pdf")
+    if size == "custom" and orientation == "keep":
+        run(inp, out, paper[0] * 72 / 25.4, paper[1] * 72 / 25.4, pages, False)
+    elif orientation != "keep":
+        wide = orientation == "landscape"
+        run(inp, out, long if wide else short, short if wide else long, pages, turn)
+    else:
+        portrait, landscape = [], []
+        for number in chosen:
+            width, height = before[number - 1]
+            (landscape if width > height else portrait).append(str(number))
+        if portrait and landscape:
+            with tempfile.TemporaryDirectory(dir=out_dir) as work:
+                step = os.path.join(work, "portrait.pdf")
+                run(inp, step, short, long, ",".join(portrait), False)
+                run(step, out, long, short, ",".join(landscape), False)
+        elif portrait:
+            run(inp, out, short, long, pages, False)
+        else:
+            run(inp, out, long, short, pages, False)
+    with pikepdf.open(out) as pdf:
+        if len(pdf.pages) != len(before):
+            raise RuntimeError("resizing changed the page count")
+        changed = sum(any(abs(a - b) > 1 for a, b in zip(old, _shown_size(page)))
+                      for old, page in zip(before, pdf.pages))
+    return _doc_out(out, out_dir, {"changed_pages": changed}, source=inp)
 
 
 HANDLERS = {
@@ -326,6 +493,7 @@ HANDLERS = {
     "document.pdf.delete-pages": delete_pages,
     "document.pdf.extract-pages": extract_pages,
     "document.pdf.merge": pdf_merge,
+    "document.pdf.resize-pages": resize_pages,
     "document.pdf.rotate": rotate,
     "document.pdf.split": pdf_split,
     "document.pdf.encrypt": encrypt,

@@ -1,0 +1,10 @@
+capability: document.pdf.split-bookmarks
+version: 1.0.0
+summary: Split a bookmarked PDF into chapter files in page order, keeping introductory pages and a list of source page ranges.
+inputs:
+  document: { type: Document, primary: true }
+outputs:
+  archive: { type: Archive, primary: true, description: "Numbered PDFs and manifest.json with bookmark titles and inclusive page ranges" }
+settings:
+  depth: { type: integer, minimum: 1, maximum: 10, default: 1, description: "Use 1 for top-level chapters, 2 to also split at subsections, and so on." }
+deterministic: true

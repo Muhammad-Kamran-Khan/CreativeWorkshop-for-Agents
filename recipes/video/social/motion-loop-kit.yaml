@@ -1,0 +1,15 @@
+recipe: video.social.motion-loop-kit
+version: 1.0.0
+summary: Create silent blended and forward-reverse loops from a short motion clip, with an animated WebP and poster.
+inputs: { clip: Video }
+outputs:
+  blended-loop: { type: Video, from: $blend }
+  boomerang:    { type: Video, from: $boom }
+  animated-webp: { type: Image, from: $webp }
+  poster:       { type: Image, from: $poster }
+steps:
+  mute:   { use: video.audio.mute, in: $inputs.clip }
+  blend:  { use: video.timeline.loop, in: $mute, with: { style: blend, overlap: 0.5 } }
+  boom:   { use: video.timeline.loop, in: $mute, with: { style: boomerang } }
+  webp:   { use: video.format.to-animation, in: $blend, with: { format: webp, fps: 12, width: 480 } }
+  poster: { use: video.frames.thumbnail, in: $blend }

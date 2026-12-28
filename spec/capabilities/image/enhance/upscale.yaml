@@ -1,0 +1,10 @@
+capability: image.enhance.upscale
+version: 1.0.0
+summary: Upscale a picture 2 to 4 times, enlarging it to a higher resolution with an AI model that adds plausible detail instead of the blur of an ordinary resize.
+inputs:
+  image: { type: Image, primary: true }
+outputs:
+  image: { type: Image, primary: true }
+settings:
+  scale: { type: integer, minimum: 2, maximum: 4, default: 4, description: "how many times wider and taller: 2, 3 or 4" }
+deterministic: true

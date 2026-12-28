@@ -3,7 +3,7 @@ import sys
 import tempfile
 import unittest
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageCms, ImageDraw
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import adapter  # noqa: E402
@@ -79,6 +79,68 @@ class TestRembgAdapter(unittest.TestCase):
                                       "settings": {"padding": 0.5}, "output_dir": self.tmp.name})
                 with Image.open(res["outputs"][key]["path"]) as out:
                     self.assertGreater(out.height, out.width)
+
+    def photo(self, name, mode="RGB", **options):
+        with Image.open(self.img) as im:
+            im = im.convert("RGB")
+        if mode == "LAB":
+            im = ImageCms.profileToProfile(im, ImageCms.createProfile("sRGB"), ImageCms.createProfile("LAB"), outputMode="LAB")
+        elif mode != "RGB":
+            im = im.convert(mode)
+        path = os.path.join(self.tmp.name, name)
+        im.save(path, **options)
+        return path
+
+    def opened(self, capability, path, **settings):
+        out = adapter.invoke({"capability": f"image.{capability}@1", "inputs": {"image": {"path": path}},
+                              "settings": settings, "output_dir": self.tmp.name})["outputs"]
+        with Image.open(next(iter(out.values()))["path"]) as im:
+            im.load()
+            return im
+
+    def test_a_new_background_keeps_the_colour_profile(self):
+        srgb = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+        # In this profile red and green have changed places.
+        turned = srgb.replace(b"rXYZ", b"????", 1).replace(b"gXYZ", b"rXYZ", 1).replace(b"????", b"gXYZ", 1)
+        path = self.photo("wide.png", icc_profile=turned)
+        for color in ("#ff0000", "f00", "red"):
+            with self.subTest(color=color):
+                out = self.opened("background.remove", path, bgcolor=color)
+                self.assertEqual((out.mode, out.info.get("icc_profile")), ("RGB", turned))
+                for value, expected in zip(out.getpixel((2, 2)), (0, 255, 0)):       # looks red
+                    self.assertAlmostEqual(value, expected, delta=12)
+                for value, expected in zip(out.getpixel((80, 80)), (20, 40, 140)):   # the subject is not converted
+                    self.assertAlmostEqual(value, expected, delta=3)
+        self.assertEqual(self.opened("background.remove", path).info.get("icc_profile"), turned)
+        plain = self.opened("background.remove", self.photo("plain.png"), bgcolor="white")
+        self.assertNotIn("icc_profile", plain.info)
+        self.assertGreater(min(plain.getpixel((2, 2))), 250)
+        for color in ("nonsense", "#12"):
+            with self.assertRaisesRegex(ValueError, "such as #ff6600"):
+                self.opened("background.remove", path, bgcolor=color)
+
+    def test_results_keep_the_print_size(self):
+        exif = Image.Exif()
+        exif[0x0112] = 6        # stored on its side
+        for path, expected in ((self.photo("scan.png", dpi=(300, 150)), (300, 150)), (self.photo("scan.jpg", dpi=(300, 150), exif=exif), (150, 300)),
+                               (self.photo("scan.tif", dpi=(300, 150), exif=exif), (150, 300)), (self.photo("none.png"), None)):
+            for capability, settings in (("background.remove", {}), ("background.remove", {"bgcolor": "#ffffff"}),
+                                         ("segment.subject", {}), ("geometry.crop-to-subject", {})):
+                with self.subTest(path=os.path.basename(path), capability=capability, settings=settings):
+                    dpi = self.opened(capability, path, **settings).info.get("dpi")
+                    self.assertEqual(dpi and tuple(round(n) for n in dpi), expected)
+
+    def test_pictures_that_png_cannot_hold(self):
+        lab = ImageCms.ImageCmsProfile(ImageCms.createProfile("LAB")).tobytes()
+        for path in (self.photo("lab.tif", "LAB"), self.photo("named-lab.tif", "LAB", icc_profile=lab), self.photo("print.jpg", "CMYK"),
+                     self.photo("damaged.jpg", "CMYK", icc_profile=b"\0" * 16 + b"CMYK" + b"\0" * 180)):
+            for capability in ("background.remove", "geometry.crop-to-subject"):
+                with self.subTest(path=os.path.basename(path), capability=capability):
+                    out = self.opened(capability, path)
+                    self.assertNotIn("icc_profile", out.info)
+                    for value, expected in zip(out.convert("RGB").getpixel((out.width // 2, out.height // 2)), (20, 40, 140)):
+                        self.assertAlmostEqual(value, expected, delta=8)
+        self.assertEqual(self.opened("geometry.crop-to-subject", self.photo("float.tif", "F")).mode, "L")
 
     def test_cmyk_and_16_bit_inputs(self):
         cmyk, gray = os.path.join(self.tmp.name, "print.jpg"), os.path.join(self.tmp.name, "gray16.png")

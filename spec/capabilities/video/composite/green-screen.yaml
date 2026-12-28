@@ -1,0 +1,30 @@
+capability: video.composite.green-screen
+version: 1.0.0
+summary: Remove the green or blue screen behind a person (chroma key) and put a picture or video there instead.
+inputs:
+  video: { type: Video, primary: true, description: "filmed in front of an evenly lit green or blue screen" }
+  background: { type: Any, optional: true, description: "a picture or video for the new background; without one the result is a transparent WebM" }
+outputs:
+  video: { type: Video, primary: true, description: "same size, length and sound as the original" }
+settings:
+  color:
+    type: string
+    default: auto
+    description: "colour of the screen; auto finds it along the edges of the picture, or give a hex colour such as #1fae4b"
+  tolerance:
+    type: number
+    minimum: 0.05
+    maximum: 1
+    default: 0.5
+    description: "how different from the screen colour a pixel may be and still go: raise it when shadows of the screen stay, lower it when parts of the person vanish"
+  softness:
+    type: number
+    minimum: 0
+    maximum: 1
+    default: 0.2
+    description: "how gradual the edge is, for hair and movement"
+  despill:
+    type: boolean
+    default: true
+    description: "take the green or blue shine off skin and clothes"
+deterministic: true

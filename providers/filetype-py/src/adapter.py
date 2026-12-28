@@ -44,6 +44,10 @@ def _decode(sample):
 
 
 def _detect_text_kind(src, text, encoding):
+    # The signature must start on the first line, immediately after the optional UTF-8 BOM.
+    header = re.split(r"[\r\n]", text, maxsplit=1)[0]
+    if encoding == "utf-8-sig" and re.fullmatch(r"WEBVTT(?:[ \t].*)?", header) and "-->" not in header:
+        return {"extension": "vtt", "mime": "text/vtt", "category": "subtitle"}
     text = text.lstrip()
     if re.match(r"<!doctype\s+html", text, re.I):
         return {"extension": "html", "mime": "text/html", "category": "document"}
@@ -63,8 +67,6 @@ def _detect_text_kind(src, text, encoding):
             return {"extension": "json", "mime": "application/json", "category": "data"}
         except Exception:
             pass
-    if text[:6].lower() == "webvtt":
-        return {"extension": "vtt", "mime": "text/vtt", "category": "subtitle"}
     if re.match(r"(?:\d+\s*\n\s*)?\d+:\d\d:\d\d[,.]\d+\s*-->\s*\d", text):
         return {"extension": "srt", "mime": "application/x-subrip", "category": "subtitle"}
     if text[:13].lower() == "[script info]":

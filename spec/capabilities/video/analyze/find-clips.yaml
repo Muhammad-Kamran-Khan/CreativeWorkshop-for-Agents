@@ -1,0 +1,22 @@
+capability: video.analyze.find-clips
+version: 1.0.0
+summary: Find the best clip windows in a long spoken video, such as a podcast, interview or stream, and rank them with timestamps.
+inputs:
+  video: { type: Video, primary: true }
+outputs:
+  clips:
+    type: Data
+    primary: true
+    description: >
+      Version 1 JSON named clips.json. It records the source duration and a summary of speech and
+      pauses, with each pause start and end. The ranked clips list gives each candidate a rank,
+      start, end and duration in seconds, a score from 0 to 100, the peak level in dB, the share of
+      the window that is speech, and a short reason. Clip edges sit inside natural pauses so a clip
+      does not start or end in the middle of a word.
+settings:
+  min_duration:         { type: number, minimum: 1.0, maximum: 600.0, default: 15.0, description: "shortest clip to suggest, in seconds" }
+  max_duration:         { type: number, minimum: 1.0, maximum: 1800.0, default: 60.0, description: "longest clip to suggest, in seconds" }
+  max_clips:            { type: integer, minimum: 1, maximum: 50, default: 5, description: "how many ranked clips to return" }
+  silence_threshold_db: { type: number, minimum: -90.0, maximum: 0.0, default: -35.0, description: "level in dB below which sound counts as a pause" }
+  min_silence:          { type: number, minimum: 0.05, maximum: 10.0, default: 0.4, description: "shortest pause, in seconds, that can separate speech" }
+deterministic: true

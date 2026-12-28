@@ -1,0 +1,24 @@
+capability: document.pdf.letterhead
+version: 1.0.0
+summary: Put a letterhead or page design from one PDF behind the text of another, with its own look for the following pages.
+inputs:
+  document: { type: Document, primary: true, description: "the letter, offer or invoice" }
+  letterhead: { type: Document, description: "the design: page 1 for the first page and, if there is one, page 2 for the pages after it" }
+outputs:
+  document: { type: Document, primary: true, description: "the document with its text, links and form fields as they were" }
+settings:
+  following_pages:
+    type: string
+    enum: [auto, second, same, plain]
+    default: auto
+    description: "what the pages after the first get: auto uses page 2 of the design if there is one and page 1 otherwise, plain leaves them empty"
+  placement:
+    type: string
+    enum: [behind, on-top]
+    default: behind
+    description: "on-top is for documents with a white page background, which would cover the design"
+  pages:
+    type: string
+    default: ""
+    description: "only these pages, such as 1-3,5 or odd; the first of them gets page 1 of the design. Empty means all"
+deterministic: true

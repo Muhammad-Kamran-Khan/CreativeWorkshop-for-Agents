@@ -1,0 +1,12 @@
+capability: 3d.mesh.split-parts
+version: 1.0.0
+summary: Take a 3D model apart into its loose pieces, one file each, to print, paint or edit them separately.
+inputs:
+  mesh: { type: Mesh, primary: true, description: "a model whose pieces do not touch each other" }
+outputs:
+  archive: { type: Archive, primary: true, description: "one file per piece, the largest first, and a list with their sizes and places" }
+settings:
+  format: { type: string, enum: [stl, 3mf, glb, obj, ply], default: stl, description: "stl and 3mf open in printing programs; glb keeps colours and pictures" }
+  place: { type: string, enum: [keep, ground], default: keep, description: "keep leaves each piece where it was, so they still fit together; ground centres each one and stands it on the floor" }
+  smallest: { type: number, minimum: 0, maximum: 100, default: 1, description: "leave out crumbs smaller than this percentage of the largest piece" }
+deterministic: true

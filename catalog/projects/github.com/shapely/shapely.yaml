@@ -1,0 +1,24 @@
+source: github.com/shapely/shapely
+name: shapely
+discovered: '2026-12-28'
+via:
+- contributor
+language: Python
+license: BSD-3-Clause
+forms:
+- library
+integration: library
+install: pip install shapely
+activity:
+  stars: 4587
+  last_push: '2026-12-21'
+  latest_release: 2.2.0
+  archived: false
+status: integrated
+selected_for:
+- vector.convert.dxf
+- vector.convert.embroidery
+could_add:
+- vector.path.boolean
+- vector.path.offset
+notes: 'vector: Joins, cuts and offsets flat shapes. Used here to prepare artwork for cutting and embroidery.'

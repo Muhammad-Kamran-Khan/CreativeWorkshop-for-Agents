@@ -1,0 +1,10 @@
+capability: document.extract.attachments
+version: 1.1.0
+summary: Extract the files embedded in a PDF with their original names and contents into a ZIP archive with a manifest.
+inputs:
+  document: { type: Document, primary: true }
+outputs:
+  archive: { type: Archive, primary: true, description: "The embedded files and manifest.json, which lists each file's name, size, SHA-256, description and the page it is attached to, if any" }
+settings:
+  allow_empty: { type: boolean, default: false, description: "return a ZIP with an empty manifest when the PDF contains no files" }
+deterministic: true

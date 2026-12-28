@@ -1,3 +1,5 @@
+3d.format.slices: Slice a 3D model for laser cutting
+3d.mesh.boolean: Join, cut or intersect 3D meshes
 3d.print.ready-mesh: Prepare a mesh for 3D printing
 animation.character.rig-after-effects: Rig a layered PSD for After Effects
 animation.rig-2d.after-effects: Create a 2D rig for After Effects
@@ -7,19 +9,30 @@ audio.format.channels: Change audio channels
 audio.mix.tracks: Mix audio tracks
 audio.mix.volume: Change audio volume
 audio.podcast.clean-and-loud: Clean up podcast audio
+audio.production.edit-handoff-kit: Prepare audio for editing and transcription
+audio.separate.stems: Separate a song into stems
+audio.separate.vocals: Separate vocals from music
 audio.transcribe.notes: Transcribe music to MIDI
 color.accessibility.contrast: Check colour contrast
+color.accessibility.fix-contrast: Adjust a palette for readable contrast
 color.convert.name: Find the nearest colour name
 color.convert.values: Convert colour values
 color.palette.harmony: Create a colour harmony
+design.brand.campaign-kit: Create matching banners, slides and posters
+design.code.barcode: Generate a barcode
+design.code.qr: Generate a QR code
 document.generate.typeset: Typeset a PDF
+document.pdf.attach: Attach files to a PDF
+document.pdf.letterhead: Add letterhead to a PDF
 document.pdf.page-numbers: Add PDF page numbers
+document.review.pdf-content-kit: Review PDF text, tables and attachments
 document.sign.apply: Sign a PDF
 document.sign.verify: Verify PDF signatures
 font.convert.desktop: Convert to a desktop font
 font.convert.web: Convert to a web font
 font.inspect.coverage: Check font coverage
 font.inspect.metadata: Read font metadata
+font.merge.combine: Combine two fonts
 font.validate.qa: Check font quality
 font.web.optimize-latin: Optimize a Latin font for the web
 image.adjust.auto-enhance: Auto-enhance an image
@@ -29,9 +42,16 @@ image.adjust.hue-saturation: Adjust hue and saturation
 image.adjust.levels: Adjust image levels
 image.adjust.white-balance: Adjust white balance
 image.analyze.ask: Ask a question about an image
+image.analyze.codes: Read QR codes and barcodes
+image.analyze.duplicates: Find duplicate photos
 image.analyze.font-identify: Identify a font in an image
+image.color.match: Match colours between photos
 image.composite.border: Add an image border
+image.composite.clean-plate: Make a clean background plate from three photos
+image.composite.merge-exposures: Merge photo exposures for an HDR look
+image.composite.panorama: Stitch photos into a panorama
 image.composite.text: Add text to an image
+image.convert.relief: Turn a photo into a 3D relief or lithophane
 image.enhance.low-light: Brighten a low-light photo
 image.filter.edge-detect: Detect image edges
 image.filter.vignette: Add a vignette
@@ -42,9 +62,12 @@ image.generate.relight: Change image lighting
 image.generate.restyle: Restyle an image
 image.geometry.auto-orient: Correct image orientation
 image.geometry.perspective: Correct perspective
+image.organize.deduplicate: Remove duplicate photos from a ZIP
 image.palette.from-photo-ramp: Create a colour ramp from a photo
+image.product.alpha-delivery-kit: Export transparent PNG and WebP sizes
 image.restore.face: Restore faces in a photo
 image.vectorize.trace: Trace an image to SVG
+image.web.responsive-set: Make responsive WebP images
 material.texture.channel-pack: Pack texture channels
 media.probe.file-type: Detect file type
 vector.convert.dxf: Convert SVG to DXF
@@ -54,8 +77,22 @@ vector.convert.pdf: Convert SVG to PDF
 vector.convert.to-svg: Convert artwork to SVG
 vector.icon.to-png-badge: Make a PNG badge from an SVG
 vector.render.raster: Convert SVG to PNG
+video.audio.soundtrack-audit-kit: Check audio levels in a video
+video.composite.green-screen: Replace a green or blue screen
 video.composite.text-overlay: Add text to video
 video.format.to-animation: Convert video to GIF, WebP or APNG
 video.frames.contact-sheet: Create a video contact sheet
+video.reference.director-kit: Analyze a video’s editing, color and sound
+video.restore.clean-up: Clean up grain and flicker in a video
+video.social.spoken-rough-cut-kit: Trim pauses from a spoken video
 video.stabilize.deshake: Stabilize video
+video.subtitle.add-track: Add a subtitle track to a video
+video.subtitle.burn-in: Burn captions into a video
+video.subtitle.generate: Generate video captions and subtitles
+video.timeline.chapters: Add chapters to a video
+video.timeline.freeze-frame: Freeze a video frame
+video.timeline.reverse: Reverse a video or make a boomerang
+video.timeline.slow-motion: Make a slow-motion video
+video.transform.flatten-360: Turn 360° footage into a flat video
 video.transform.reframe-smart: Reframe video to follow a subject
+video.web.playback-kit: Prepare a video for web playback

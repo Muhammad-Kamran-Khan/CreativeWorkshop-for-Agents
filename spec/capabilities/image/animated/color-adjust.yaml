@@ -1,0 +1,14 @@
+capability: image.animated.color-adjust
+version: 1.0.0
+summary: Adjust colour temperature, tint, brightness, contrast, and saturation across every frame of an animated GIF or WebP while preserving timing and looping.
+inputs:
+  image: { type: Image, primary: true }
+outputs:
+  image: { type: Image, primary: true }
+settings:
+  temperature: { type: number, minimum: -100, maximum: 100, default: 0.0, description: "cool down blue (negative) or warm up yellow (positive)" }
+  tint:        { type: number, minimum: -100, maximum: 100, default: 0.0, description: "shift toward green (negative) or magenta (positive)" }
+  brightness:  { type: number, minimum: -100, maximum: 100, default: 0.0, description: "darken (negative) or brighten (positive)" }
+  contrast:    { type: number, minimum: -100, maximum: 100, default: 0.0, description: "reduce (negative) or increase (positive) contrast" }
+  saturation:  { type: number, minimum: -100, maximum: 100, default: 0.0, description: "desaturate (negative) or boost colour intensity (positive)" }
+deterministic: true

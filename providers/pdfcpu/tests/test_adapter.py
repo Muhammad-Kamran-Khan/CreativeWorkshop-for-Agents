@@ -1,10 +1,12 @@
 """Provider tests for pdfcpu adapter, run inside its isolated environment."""
+import io
 import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 
@@ -41,7 +43,46 @@ class PdfcpuTests(unittest.TestCase):
     def test_describe(self):
         res = self.call({"method": "describe"})[0]["result"]
         self.assertEqual(res["provider"], "pdfcpu")
-        self.assertEqual(len(res["bindings"]), 10)
+        self.assertEqual(len(res["bindings"]), 11)
+
+    def test_edits_keep_dates_and_repeat_byte_for_byte(self):
+        cases = (("delete-pages", {"pages": "2"}), ("extract-pages", {"pages": "1"}),
+                 ("rotate", {"degrees": 90}), ("watermark", {"text": "Review"}), ("page-numbers", {}),
+                 ("split", {"span": 1}), ("merge", {"extra_pdfs": SAMPLE_PDF}), ("resize-pages", {"size": "a5"}))
+
+        def run(cap, settings):
+            reply = self.invoke(f"document.pdf.{cap}@1", settings=settings)
+            self.assertIn("result", reply, reply)
+            output, = reply["result"]["outputs"].values()
+            with open(output["path"], "rb") as stream:
+                data = stream.read()
+            self.assertEqual(output["props"]["bytes"], len(data))
+            return data
+
+        first = {cap: run(cap, settings) for cap, settings in cases}
+        time.sleep(1.05)
+        with pikepdf.open(SAMPLE_PDF) as source:
+            dates = {key: str(source.docinfo.get(key, "")) for key in ("/CreationDate", "/ModDate")}
+        for cap, settings in cases:
+            with self.subTest(cap=cap):
+                second = run(cap, settings)
+                self.assertTrue(first[cap] == second, f"{cap} changed between identical runs")
+                if cap == "split":
+                    with zipfile.ZipFile(io.BytesIO(second)) as bundle:
+                        pages = [bundle.read(name) for name in bundle.namelist() if name.endswith(".pdf")]
+                    self.assertEqual(len(pages), 2)
+                else:
+                    pages = [second]
+                for data in pages:
+                    with pikepdf.open(io.BytesIO(data)) as pdf:
+                        self.assertEqual({key: str(pdf.docinfo.get(key, "")) for key in dates}, dates)
+
+    def test_editing_an_undated_pdf_keeps_it_undated(self):
+        path = self.pdf(2)
+        reply = self.invoke("document.pdf.rotate@1", path, {"degrees": 90})
+        with pikepdf.open(reply["result"]["outputs"]["document"]["path"]) as pdf:
+            self.assertNotIn("/CreationDate", pdf.docinfo)
+            self.assertNotIn("/ModDate", pdf.docinfo)
 
     def test_extract_and_delete_pages(self):
         ext = self.invoke("document.pdf.extract-pages@1", settings={"pages": "1"})["result"]["outputs"]["document"]
@@ -120,6 +161,83 @@ class PdfcpuTests(unittest.TestCase):
             return [b"".join(bytes(operands[0]) for form in page.obj.Resources.XObject.values()
                              for operands, operator in pikepdf.parse_content_stream(form)
                              if str(operator) == "Tj").decode("cp1252") for page in pdf.pages]
+
+    def stamp_boxes(self, cap, settings, *sizes):
+        """The corners of the stamp on each page, as (left, bottom, right, top)."""
+        path = os.path.join(self.tmp, "sized.pdf")
+        with pikepdf.new() as pdf:
+            for size in sizes:
+                pdf.add_blank_page(page_size=size)
+            pdf.save(path)
+        res = self.invoke(f"document.pdf.{cap}@1", path, settings)
+        boxes = []
+        with pikepdf.open(res["result"]["outputs"]["document"]["path"]) as pdf:
+            for page in pdf.pages:
+                a, b, c, d, e, f = next([float(n) for n in operands] for operands, operator in pikepdf.parse_content_stream(page)
+                                        if str(operator) == "cm")
+                x0, y0, x1, y1 = (float(n) for n in next(iter(page.obj.Resources.XObject.values())).BBox)
+                corners = [(a * x + c * y + e, b * x + d * y + f) for x in (x0, x1) for y in (y0, y1)]
+                boxes.append((min(x for x, _ in corners), min(y for _, y in corners),
+                              max(x for x, _ in corners), max(y for _, y in corners)))
+        return boxes
+
+    def assertOnPage(self, box, size):
+        self.assertGreaterEqual(min(box[:2]), -1, (box, size))
+        self.assertLessEqual(box[2], size[0] + 1, (box, size))
+        self.assertLessEqual(box[3], size[1] + 1, (box, size))
+
+    def test_page_numbers_have_a_normal_size(self):
+        # The box has a margin of 12 points on every side.
+        for fmt in ("%p", "Page %p of %P", "Quarterly report, page %p of %P"):
+            for position in ("bc", "tr"):
+                with self.subTest(fmt=fmt, position=position):
+                    size = (595, 842)
+                    box = self.stamp_boxes("page-numbers", {"format": fmt, "position": position}, size)[0]
+                    self.assertOnPage(box, size)
+                    self.assertLess(box[3] - box[1], 45)
+                    self.assertGreater(box[3] - box[1], 30)
+                    self.assertTrue(box[1] < 1 if position == "bc" else box[3] > 841, box)
+        slide = self.stamp_boxes("page-numbers", {}, (1920, 1080))[0]
+        self.assertGreater(slide[3] - slide[1], 40)      # larger on a large page, but still small beside it
+        self.assertLess(slide[3] - slide[1], 70)
+
+    def test_mixed_pages_keep_numbers_small_enough_for_a4(self):
+        first, second = self.stamp_boxes("page-numbers", {}, (595, 842), (1920, 1080))
+        self.assertLess(first[3] - first[1], 40)
+        self.assertOnPage(first, (595, 842))
+        self.assertOnPage(second, (1920, 1080))
+
+    def test_long_page_number_text_stays_on_the_page(self):
+        size = (300, 400)
+        self.assertOnPage(self.stamp_boxes("page-numbers", {"format": "A very long title of a report " * 4 + "%p of %P"}, size)[0], size)
+
+    def test_watermark_stays_on_the_page_whatever_its_shape(self):
+        sizes = (595, 842), (842, 595), (1920, 1080), (400, 400)
+        for text in ("A", "No", "TOP\nSECRET", "TOP\\nSECRET", "a\nb\nc\nd", "DRAFT", "Do not copy this document"):
+            for size in sizes:
+                with self.subTest(text=text, size=size):
+                    self.assertOnPage(self.stamp_boxes("watermark", {"text": text}, size)[0], size)
+        for box, size in zip(self.stamp_boxes("watermark", {"text": "A"}, *sizes), sizes):
+            self.assertOnPage(box, size)
+        # An ordinary word keeps the size it had.
+        box = self.stamp_boxes("watermark", {}, (595, 842))[0]
+        self.assertGreater(box[2] - box[0], 380)
+
+    def test_page_selection_that_cannot_be_read_is_explained(self):
+        for cap in ("extract-pages", "delete-pages", "rotate"):
+            for pages in ("1;2", "all", "last"):
+                with self.subTest(cap=cap, pages=pages):
+                    message = self.invoke(f"document.pdf.{cap}@1", settings={"pages": pages})["error"]["message"]
+                    self.assertIn(f"cannot read the page selection '{pages}'", message)
+                    self.assertIn("such as 1,3-5", message)
+        for cap in ("extract-pages", "delete-pages"):
+            self.assertIn("no page is chosen", self.invoke(f"document.pdf.{cap}@1", settings={"pages": " "})["error"]["message"])
+        self.assertIn("result", self.invoke("document.pdf.rotate@1", settings={"pages": " "}))      # all pages
+        self.assertIn("result", self.invoke("document.pdf.extract-pages@1", settings={"pages": "l"}))
+
+    def test_deleting_every_page_is_explained(self):
+        message = self.invoke("document.pdf.delete-pages@1", settings={"pages": "1-2"})["error"]["message"]
+        self.assertIn("needs at least one page", message)
 
     def test_percent_signs_are_printed(self):
         for cap, key, text, expected in (
@@ -228,6 +346,72 @@ class PdfcpuTests(unittest.TestCase):
             f.write(b"bad PDF")
         response = self.invoke("document.pdf.read-form@1", pdf_path=malformed)
         self.assertEqual(response["error"]["data"]["code"], "provider.failed")
+
+    def mixed(self):
+        """A tall Letter page, a wide one, a small one and a tall one that is shown turned; each has a mark and a link."""
+        path = os.path.join(self.tmp, "mixed.pdf")
+        with pikepdf.new() as pdf:
+            for wide, high, turned in ((612, 792, 0), (792, 612, 0), (300, 400, 0), (612, 792, 90)):
+                page = pdf.add_blank_page(page_size=(wide, high))
+                page.Contents = pdf.make_stream(b"1 0 0 rg 0 0 %d %d re f" % (wide, high))
+                page.Annots = pdf.make_indirect([pikepdf.Dictionary(
+                    Type=pikepdf.Name.Annot, Subtype=pikepdf.Name.Link, Rect=[0, 0, wide, high], Border=[0, 0, 0],
+                    A=pikepdf.Dictionary(S=pikepdf.Name.URI, URI=pikepdf.String("https://example.com")))])
+                page.Rotate = turned
+            pdf.save(path)
+        return path
+
+    def sizes(self, reply):
+        """The pages in millimetres as they are shown, with the share of the paper that the link covers."""
+        shown = []
+        with pikepdf.open(reply["result"]["outputs"]["document"]["path"]) as pdf:
+            for page in pdf.pages:
+                left, bottom, right, top = (float(n) for n in page.mediabox)
+                wide, high = right - left, top - bottom
+                x0, y0, x1, y1 = (float(n) for n in page.Annots[0].Rect)
+                share = abs((x1 - x0) * (y1 - y0)) / (wide * high)
+                if int(page.get("/Rotate", 0)) % 180:
+                    wide, high = high, wide
+                shown.append((round(wide * 25.4 / 72), round(high * 25.4 / 72), round(share, 1)))
+        return shown
+
+    def resize(self, **settings):
+        return self.invoke("document.pdf.resize-pages@1", self.mixed(), settings)
+
+    def test_resize_gives_every_page_one_paper_size(self):
+        reply = self.resize(size="a4")
+        self.assertEqual([size[:2] for size in self.sizes(reply)], [(210, 297), (297, 210), (210, 297), (297, 210)])
+        self.assertTrue(all(share >= 0.9 for *_, share in self.sizes(reply)), self.sizes(reply))    # links move along
+        self.assertEqual(reply["result"]["outputs"]["document"]["props"]["changed_pages"], 4)
+
+    def test_resize_orientation_and_turning(self):
+        flat = self.sizes(self.resize(size="a4", orientation="portrait"))
+        self.assertEqual({size[:2] for size in flat}, {(210, 297)})
+        self.assertLess(flat[1][2], 0.7)            # the wide page is smaller, and still the right way up
+        turned = self.sizes(self.resize(size="a4", orientation="portrait", turn=True))
+        self.assertEqual({size[:2] for size in turned}, {(210, 297)})
+        self.assertGreaterEqual(turned[1][2], 0.9)
+        self.assertEqual({size[:2] for size in self.sizes(self.resize(size="a5", orientation="landscape"))}, {(210, 148)})
+
+    def test_resize_only_some_pages(self):
+        for pages in ("3", " 3 - 3 "):
+            reply = self.resize(size="a5", pages=pages)
+            self.assertEqual([size[:2] for size in self.sizes(reply)], [(216, 279), (279, 216), (148, 210), (279, 216)])
+            self.assertEqual(reply["result"]["outputs"]["document"]["props"]["changed_pages"], 1)
+        self.assertIn("matches no page", self.resize(size="a5", pages="9")["error"]["message"])
+
+    def test_resize_uses_page_selection_syntax(self):
+        for selection in ("2,l", "even", "2, 4-"):
+            with self.subTest(selection=selection):
+                reply = self.resize(size="a5", pages=selection)
+                self.assertEqual([size[:2] for size in self.sizes(reply)],
+                                 [(216, 279), (210, 148), (106, 141), (210, 148)])
+        self.assertIn("cannot read the page selection", self.resize(pages="oops")["error"]["message"])
+
+    def test_resize_to_a_custom_size(self):
+        sizes = self.sizes(self.resize(size="custom", width=200, height=100))
+        self.assertEqual({size[:2] for size in sizes}, {(200, 100)})
+        self.assertIn("needs both width and height", self.resize(size="custom", width=200)["error"]["message"])
 
 
 if __name__ == "__main__":

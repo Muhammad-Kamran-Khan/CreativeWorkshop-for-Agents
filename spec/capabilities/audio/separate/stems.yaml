@@ -1,0 +1,9 @@
+capability: audio.separate.stems
+version: 1.0.0
+summary: Split a song into stems, separating the vocals, drums, bass and everything else into their own tracks with an AI model, for remixing, sampling or practice.
+inputs:
+  audio: { type: Audio, primary: true }
+outputs:
+  archive: { type: Archive, primary: true, description: "ZIP with vocals.wav, drums.wav, bass.wav and other.wav, each as long as the input and at its sample rate and channel count, and manifest.json with each stem's peak level" }
+settings: {}
+deterministic: true

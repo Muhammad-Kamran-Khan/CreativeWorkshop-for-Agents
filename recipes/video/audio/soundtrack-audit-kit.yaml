@@ -1,0 +1,18 @@
+recipe: video.audio.soundtrack-audit-kit
+version: 1.0.0
+summary: "Extract a video's soundtrack for review and produce loudness, suspected clipping, quiet intervals, waveform and spectrogram reports."
+inputs: { clip: Video }
+outputs:
+  soundtrack: { type: Audio, from: $audio }
+  loudness: { type: Data, from: $loudness }
+  clipping: { type: Data, from: $clipping }
+  quiet-intervals: { type: Data, from: $silence }
+  waveform: { type: Image, from: $waveform }
+  spectrogram: { type: Image, from: $spectrogram }
+steps:
+  audio: { use: video.audio.extract, in: $inputs.clip, with: {"format":"wav"} }
+  loudness: { use: audio.analyze.loudness, in: $audio }
+  clipping: { use: audio.analyze.clipping, in: $audio }
+  silence: { use: audio.analyze.silence, in: $audio }
+  waveform: { use: audio.analyze.waveform, in: $audio, with: {"width":1200,"height":240} }
+  spectrogram: { use: audio.analyze.spectrogram, in: $audio, with: {"width":1200,"height":600} }

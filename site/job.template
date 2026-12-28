@@ -6,7 +6,9 @@
   <title>{{ title }}</title>
   <meta name="description" content="{{ description }}">
   <link rel="canonical" href="{{ url }}">
-  <meta name="theme-color" content="#0B0B0C">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#ffffff">
+  <script src="../theme.js"></script>
   <meta property="og:title" content="{{ title }}">
   <meta property="og:description" content="{{ description }}">
   <meta property="og:url" content="{{ url }}">
@@ -15,15 +17,13 @@
   <meta property="og:type" content="website">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="icon" href="../assets/mark.svg" type="image/svg+xml">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600&amp;family=Geist+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link rel="preload" href="../assets/geist-latin.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="../style.css">
 </head>
 <body>
   {{ header }}
-  <main class="reference job">
-    <h1>{{ heading }}</h1>
+  <main class="reference job" itemscope itemtype="https://schema.org/{{ type }}" itemid="{{ url }}">
+    <h1 itemprop="headline">{{ heading }}</h1>
     {{ body }}
   </main>
   {{ footer }}

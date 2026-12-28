@@ -1,0 +1,10 @@
+capability: image.analyze.duplicates
+version: 1.0.0
+summary: Find identical and visually similar photos in a ZIP, including resized and recompressed copies.
+inputs:
+  archive: { type: Archive, primary: true, description: "ZIP of still images, including photos in subfolders" }
+outputs:
+  report: { type: Data, primary: true, description: "JSON with duplicate groups, dimensions, unmatched photos and skipped files" }
+settings:
+  distance: { type: integer, minimum: 0, maximum: 16, default: 6, description: "Maximum number of differing visual hash bits. Lower values give stricter visual matches." }
+deterministic: true

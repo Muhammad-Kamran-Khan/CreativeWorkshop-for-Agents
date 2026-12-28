@@ -58,6 +58,11 @@ class BarcodeTests(unittest.TestCase):
     def test_blank_file_gives_a_clear_error(self):
         self.assert_empty_input_error("  \n")
 
+    def test_several_lines_are_not_dropped(self):
+        self.assertIn("has 2", self.invoke("SKU-1\n\nSKU-2\n")["error"]["message"])
+        padded = self.invoke("\n  SKU-1  \n\n")
+        self.assertEqual(padded["result"]["outputs"]["vector"]["props"]["code"], "SKU-1")
+
     def test_wrong_check_digit_or_extra_digits_are_rejected(self):
         for symbology, good in (("ean13", "4006381333931"), ("ean8", "96385074"), ("upca", "036000291452")):
             wrong = good[:-1] + str((int(good[-1]) + 1) % 10)
@@ -66,6 +71,29 @@ class BarcodeTests(unittest.TestCase):
                 self.assertIn(good, res.get("error", {}).get("message", ""), (text, res))
             for text in (good, good[:-1]):
                 self.assertEqual(self.invoke(text, symbology)["result"]["outputs"]["vector"]["props"]["code"], good)
+
+    def test_product_codes_can_be_written_the_way_they_are_printed(self):
+        def drawn(text, symbology):
+            vector = self.invoke(text, symbology)["result"]["outputs"]["vector"]
+            with open(vector["path"], encoding="utf-8") as f:
+                return vector["props"]["code"], f.read()
+
+        plain = drawn("9783161484100", "ean13")
+        for text in ("978-3-16-148410-0", "978 3 16 148410 0", "978\u20133\u201316\u2013148410\u20130",
+                     "\u0669\u0667\u0668\u0663\u0661\u0666\u0661\u0664\u0668\u0664\u0661\u0660\u0660"):
+            with self.subTest(text=text):
+                self.assertEqual(drawn(text, "ean13"), plain)
+        self.assertEqual(drawn("0 36000 29145 2", "upca")[0], "036000291452")
+        self.assertIn("expected '9783161484100'", self.invoke("978-3-16-148410-5", "ean13")["error"]["message"])
+        self.assertEqual(drawn("A-1 B", "code39")[0], "A-1 B")      # here they are part of the code
+
+    def test_text_written_by_powershell(self):
+        with open(self.txt, "w", encoding="utf-16") as f:
+            f.write("SKU-12345\n")
+        reply = self.call({"method": "invoke", "params": {
+            "capability": "design.code.barcode@1", "settings": {},
+            "inputs": {"text": {"path": self.txt, "format": "txt"}}, "output_dir": self.tmp}})[0]
+        self.assertEqual(reply["result"]["outputs"]["vector"]["props"]["code"], "SKU-12345")
 
     def test_normal_code_still_produces_svg(self):
         vec = self.invoke("SKU-12345\n")["result"]["outputs"]["vector"]
@@ -85,6 +113,33 @@ class BarcodeTests(unittest.TestCase):
     def test_byte_order_mark_is_ignored(self):
         vec = self.invoke("\ufeffSKU-12345\n")["result"]["outputs"]["vector"]
         self.assertEqual(vec["props"]["code"], "SKU-12345")
+
+    def colored(self, **colors):
+        reply = self.call({"method": "invoke", "params": {
+            "capability": "design.code.barcode@1", "settings": colors,
+            "inputs": {"text": {"path": self.txt, "format": "txt"}}, "output_dir": self.tmp}})[0]
+        if "error" in reply:
+            return reply["error"]["message"]
+        with open(reply["result"]["outputs"]["vector"]["path"], encoding="utf-8") as f:
+            return f.read()
+
+    def test_colors_that_would_hide_the_bars(self):
+        for colors, message in (({"background": "#12345"}, "background must be a hex colour"),
+                                ({"foreground": "rgb(1,2"}, "foreground must be a hex colour"),
+                                ({"foreground": "transparent"}, "foreground must be a hex colour"),
+                                ({"foreground": "#FFF"}, "both #FFF"),
+                                ({"foreground": "black", "background": "#000"}, "both black"),
+                                ({"foreground": "blurple"}, "foreground must be a hex colour"),
+                                ({"foreground": "navy", "background": "Navy"}, "both navy")):
+            with self.subTest(colors=colors):
+                self.assertIn(message, self.colored(**colors))
+
+    def test_colors_people_write(self):
+        self.assertIn("fill:#224488;", self.colored(foreground="224488"))
+        self.assertIn("fill:navy;", self.colored(foreground="navy"))
+        svg = self.colored(background="transparent")
+        self.assertIn('style="fill:none"', svg)
+        self.assertNotIn("transparent", svg)
 
 
 if __name__ == "__main__":

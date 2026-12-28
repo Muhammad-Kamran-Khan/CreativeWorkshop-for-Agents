@@ -55,16 +55,20 @@ class PdfplumberTests(unittest.TestCase):
                              text=True, encoding="utf-8", env=env).stdout
         return [json.loads(line) for line in out.splitlines()]
 
-    def write_pdf(self, content, page=b"", trailer=b""):
-        """A one-page PDF with the given drawing commands."""
+    def write_pdf(self, content, page=b"", trailer=b"", letters=b""):
+        """A one-page PDF with the given drawing commands. letters says what the codes in the text stand for."""
         path = os.path.join(self.tmp, "drawn.pdf")
+        font = (b"Letters/ToUnicode 6 0 R/FirstChar 0/LastChar 255/Widths[%s]/FontDescriptor<</Type/FontDescriptor"
+                b"/FontName/Letters/Flags 4/FontBBox[0 -200 600 800]/Ascent 800/Descent -200>>" % (b"600 " * 256))
         objects = [
             b"<</Type/Catalog/Pages 2 0 R>>",
             b"<</Type/Pages/Kids[3 0 R]/Count 1>>",
             b"<</Type/Page/Parent 2 0 R/MediaBox[0 0 400 400]%s/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>" % page,
             b"<</Length %d>>stream\n%s\nendstream" % (len(content), content),
-            b"<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>",
+            b"<</Type/Font/Subtype/Type1/BaseFont/%s>>" % (font if letters else b"Helvetica"),
         ]
+        if letters:
+            objects.append(b"<</Length %d>>stream\n%s\nendstream" % (len(letters), letters))
         with open(path, "wb") as f:
             f.write(b"%PDF-1.7\n" + b"".join(b"%d 0 obj\n%s\nendobj\n" % (n, body) for n, body in enumerate(objects, 1))
                     + b"trailer\n<</Root 1 0 R/Size 6%s>>\n%%%%EOF" % trailer)
@@ -125,6 +129,20 @@ class PdfplumberTests(unittest.TestCase):
             }})[0]
             self.assertGreaterEqual(response["result"]["outputs"]["tables"]["props"]["table_count"], 1, pages)
 
+    def test_pages_are_chosen_as_in_other_pdf_utilities(self):
+        for pages, expected in (("١\u00a0-\u00a0۳", [1, 2, 3]), ("odd", [1, 3, 5]), ("even", [2, 4]), ("l", [5]), ("4-l", [4, 5]), ("2\u20133", [2, 3]),
+                                (" 1 , 3 - 4 ", [1, 3, 4]), ("Odd,2", [1, 3, 5, 2]), ("", [1, 2, 3, 4, 5]), (None, [1, 2, 3, 4, 5])):
+            with self.subTest(pages=pages):
+                self.assertEqual(adapter._parse_pages(pages, 5), expected)
+        for pages in ("all", "1;2", "1 2", "one", "1,,2", "-"):
+            with self.subTest(pages=pages), self.assertRaisesRegex(ValueError, "(cannot read|empty page) .* such as 1,3-5"):
+                adapter._parse_pages(pages, 5)
+        for pages in ("9", "4-9", "3-2", "0"):
+            with self.subTest(pages=pages), self.assertRaisesRegex(ValueError, "this PDF has 5 pages"):
+                adapter._parse_pages(pages, 5)
+        with self.assertRaisesRegex(ValueError, "matches no page: this PDF has 1 page$"):
+            adapter._parse_pages("even", 1)
+
     def test_open_ended_ranges_select_only_requested_pages(self):
         self.assertEqual(adapter._parse_pages("-2", 5), [1, 2])
         self.assertEqual(adapter._parse_pages("3-", 5), [3, 4, 5])
@@ -161,6 +179,87 @@ class PdfplumberTests(unittest.TestCase):
         with adapter.pdfplumber.open(TABLE_PDF) as pdf:
             for page in pdf.pages:
                 self.assertEqual([adapter._table_rows(t) for t in page.find_tables()], page.extract_tables())
+
+    def seen(self, *rows, from_the_right=True):
+        """The rows read from a table whose cells show this text, given from left to right."""
+        codes = {}
+        draw = []
+        for r, row in enumerate(rows):
+            for c, cell in enumerate(row):
+                x, y = 20 + 180 * c, 300 - 60 * r
+                draw.append(f"{x} {y} 180 60 re S")
+                for i, line in enumerate(cell.split("\n")):
+                    # Numbers often come from another font, and are not as high as the letters.
+                    sizes = [14 if letter.isdigit() else 9 for letter in line]
+                    left = x + 175 - 0.6 * sum(sizes) if from_the_right else x + 5
+                    draw.append(f"BT 1 0 0 1 {left:.2f} {y + 40 - 14 * i} Tm")
+                    for letter, size in zip(line, sizes):
+                        code = codes.setdefault(letter, len(codes) + 65)
+                        draw.append(f"/F1 {size} Tf <{code:02x}> Tj")
+                    draw.append("ET")
+        names = "\n".join(f"<{code:02x}> <{letter.encode('utf-16-be').hex()}>" for letter, code in codes.items())
+        letters = ("/CIDInit /ProcSet findresource begin 12 dict begin begincmap\n1 begincodespacerange <00> <ff> endcodespacerange\n"
+                   f"{len(codes)} beginbfchar\n{names}\nendbfchar\nendcmap end end")
+        return self.rows(self.write_pdf("\n".join(draw).encode(), letters=letters.encode()))[0]
+
+    def test_reads_arabic_urdu_and_hebrew_from_the_right(self):
+        for typed, shown in (
+            ("محمد علی", "یلع دمحم"),
+            ("שלום עולם", "םלוע םולש"),
+            ("لاہور 2024", "2024 روہال"),
+            ("قیمت 1,500 روپے", "ےپور 1,500 تمیق"),
+            ("تاریخ 01/02/2024 ہے", "ےہ 01/02/2024 خیرات"),
+            ("محمد Ali Khan خان", "ناخ Ali Khan دمحم"),
+            ("(رقم)", "(مقر)"),
+            ("فون 0300-1234567", "1234567-0300 نوف"),
+            ("מחיר 12.5%", "12.5% ריחמ"),
+            ("کل 3x", "3x لک"),
+            ("ماڈل iPhone 15", "iPhone 15 لڈام"),
+        ):
+            with self.subTest(typed=typed):
+                self.assertEqual(self.seen([shown, "ریدم"], ["1250", "x"]), [[typed, "مدیر"], ["1250", "x"]])
+
+    def test_reads_the_shapes_of_arabic_letters_as_letters(self):
+        self.assertEqual(self.seen(["ﻢﻗر", "ﻻ"], ["ﯽﻠﻋ\nمﺎﻧ", "ﬁ"]), [["رقم", "لا"], ["علی\nنام", "fi"]])
+
+    def test_reads_brackets_that_are_stored_as_typed(self):
+        self.assertEqual(self.seen([")مقر(", "5"]), [["(رقم)", "5"]])
+
+    def test_reads_arabic_words_in_a_left_to_right_table(self):
+        self.assertEqual(self.seen(["Name is دمحم here (5)", "Area دمحم"], ["Total: دمحم.", "1. دمحم"], ["12.5% دمحم", "10 - 20 دمحم"],
+                                   from_the_right=False),
+                         [["Name is محمد here (5)", "Area محمد"], ["Total: محمد.", "1. محمد"], ["12.5% محمد", "10 - 20 محمد"]])
+
+    def test_leaves_lines_without_arabic_letters_as_they_are(self):
+        self.assertEqual(self.seen(["دمحم\n+92 300 1234567", "تمیق\n-5.00"], ["دمحم\nOffice Ltd.", "لک\n10 - 20"]),
+                         [["محمد\n+92 300 1234567", "قیمت\n-5.00"], ["محمد\nOffice Ltd.", "کل\n10 - 20"]])
+
+    def test_reads_arabic_digits_with_their_signs(self):
+        self.assertEqual(self.seen(["\u066a\u0665\u0660 \u0645\u0635\u062e", "x"], ["1", "2"])[0][0],
+                         "\u062e\u0635\u0645 \u0665\u0660\u066a")
+        self.assertEqual("".join(adapter._from_the_right("\u0665\u0660\u066a")), "\u066a\u0665\u0660")
+
+    def letter(self, text, x0, x1, y=0, size=10):
+        return {"text": text, "x0": x0, "x1": x1, "top": -y - 0.8 * size, "bottom": -y + 0.2 * size, "matrix": (1, 0, 0, 1, x0, y)}
+
+    def test_small_raised_numbers_stay_in_their_line(self):
+        chars = [self.letter("2", 0, 3, 4, 6), self.letter("m", 3, 9), self.letter("ه", 14, 20)]
+        self.assertEqual(adapter._right_to_left_text(chars, True), "ه 2m")
+        lines = [self.letter("س", 0, 20, 0, 20), self.letter("ع", 0, 6, -8, 6), self.letter("خ", 0, 6, -15, 6)]
+        self.assertEqual(adapter._right_to_left_text(lines, True), "س\nع\nخ")
+
+    def test_gaps_and_signs_between_letters(self):
+        blank = [self.letter("ب", 0, 5), self.letter("", 5, 10), self.letter("ا", 10, 15)]
+        self.assertEqual(adapter._right_to_left_text(blank, True), "ا ب")
+        wide = [self.letter("ب", 0, 5), self.letter("\u064e", 5, 9), self.letter("ا", 9, 15)]
+        self.assertEqual(adapter._right_to_left_text(wide, True).replace("\u064e", ""), "اب")
+        self.assertEqual(adapter._right_to_left_text([self.letter("ب", 0, 5), self.letter("\ufe7c", 2, 3)], True), "ب\u0651")
+
+    def test_vowel_signs_follow_their_letter(self):
+        chars = [self.letter(*char) for char in (("ل", 0, 5), ("ك", 5, 10), ("\u064f", 7, 7), ("ك\u064f", 8, 8), ("\u064e", 2, 2))]
+        self.assertEqual(adapter._right_to_left_text(chars, True), "ك\u064fك\u064fل\u064e")
+        chars = [{**char, "text": "ك\u064f"} if char["x0"] == 5 else char for char in chars if len(char["text"]) == 2 or char["x1"] > char["x0"]]
+        self.assertEqual(adapter._right_to_left_text(chars, True), "ك\u064fل")
 
     def test_rejects_range_with_no_numbers(self):
         response = self.call({"method": "invoke", "params": {

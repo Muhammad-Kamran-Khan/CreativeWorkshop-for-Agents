@@ -250,8 +250,67 @@ def compress_optimize(inp, s, out_dir):
 
 
 def animated_optimize(inp, s, out_dir):
-    args = ["--lossless"] if s.get("lossless", False) else ["-q", str(int(s.get("quality", 80)))]
-    return _run_compress(inp, args, out_dir)
+    max_size_kb = int(s.get("max_size_kb", 0))
+    if max_size_kb <= 0:
+        args = ["--lossless"] if s.get("lossless", False) else ["-q", str(int(s.get("quality", 80)))]
+        return _run_compress(inp, args, out_dir)
+
+    limit = max_size_kb * 1024
+    scratch = os.path.join(out_dir, "_budget")
+    os.makedirs(scratch, exist_ok=True)
+    try:
+        lossless_dir = os.path.join(scratch, "lossless")
+        os.makedirs(lossless_dir, exist_ok=True)
+        res = _run_compress(inp, ["--lossless"], lossless_dir)
+        size = res["image"]["props"]["bytes_after"]
+        if size <= limit:
+            src = res["image"]["path"]
+            ext = os.path.splitext(src)[1] or ".gif"
+            dest = os.path.join(out_dir, f"compressed{ext}")
+            shutil.move(src, dest)
+            res["image"]["path"] = dest
+            res["image"]["props"]["lossless"] = True
+            return res
+        if s.get("lossless", False):
+            raise ValueError(
+                f"lossless output ({size} bytes) exceeds max_size_kb ({max_size_kb} KB). "
+                "Set lossless to false or increase max_size_kb"
+            )
+
+        lo, hi = 1, 99
+        best = None
+        smallest = size
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            step_dir = os.path.join(scratch, f"q{mid}")
+            os.makedirs(step_dir, exist_ok=True)
+            cand = _run_compress(inp, ["-q", str(mid)], step_dir)
+            cand_size = cand["image"]["props"]["bytes_after"]
+            if cand_size < smallest:
+                smallest = cand_size
+            if cand_size <= limit:
+                best = (mid, cand)
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+        if best is None:
+            raise ValueError(
+                f"cannot fit the animated GIF within {max_size_kb} KB "
+                f"(smallest output is {smallest} bytes). Increase max_size_kb or resize it first"
+            )
+
+        selected_q, chosen = best
+        src = chosen["image"]["path"]
+        ext = os.path.splitext(src)[1] or ".gif"
+        dest = os.path.join(out_dir, f"compressed{ext}")
+        shutil.move(src, dest)
+        chosen["image"]["path"] = dest
+        chosen["image"]["props"]["lossless"] = False
+        chosen["image"]["props"]["selected_quality"] = selected_q
+        return chosen
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 HANDLERS = {

@@ -1,0 +1,39 @@
+capability: document.pdf.resize-pages
+version: 1.0.0
+summary: Change the paper size of a PDF, such as US Letter to A4, or give pages of mixed sizes one size.
+inputs:
+  document: { type: Document, primary: true }
+outputs:
+  document: { type: Document, primary: true, description: "the same pages, scaled to fit without stretching or cropping; links and comments move along" }
+settings:
+  size:
+    type: string
+    enum: [a3, a4, a5, a6, letter, legal, tabloid, custom]
+    default: a4
+    description: "paper size; custom uses width and height"
+  width:
+    type: number
+    minimum: 0
+    maximum: 5000
+    default: 0
+    description: "page width in millimetres, only used with size custom"
+  height:
+    type: number
+    minimum: 0
+    maximum: 5000
+    default: 0
+    description: "page height in millimetres, only used with size custom"
+  orientation:
+    type: string
+    enum: [keep, portrait, landscape]
+    default: keep
+    description: "keep leaves wide pages wide; portrait and landscape make every page the same way up"
+  turn:
+    type: boolean
+    default: false
+    description: "with portrait or landscape: turn a page that lies the other way to fill the paper, for printing, instead of making it smaller"
+  pages:
+    type: string
+    default: ""
+    description: "pages to change, such as 1-3,7; empty changes all"
+deterministic: true

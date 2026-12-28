@@ -1,11 +1,13 @@
 """rembg provider: offline AI background removal, subject mask, and crop-to-subject via u2netp ONNX."""
+import io
 import json
 import os
+import re
 import sys
 
 import numpy as np
 import onnxruntime as ort
-from PIL import Image, ImageChops, ImageFilter, ImageOps
+from PIL import ExifTags, Image, ImageChops, ImageCms, ImageColor, ImageFilter, ImageOps
 
 _SESSION = None
 _MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
@@ -69,13 +71,67 @@ def _predict_mask(img):
     return Image.fromarray(mask_arr, mode="L").resize(img.size, Image.Resampling.LANCZOS)
 
 
-def _parse_hex(color):
-    s = color.strip().lstrip("#")
-    if len(s) == 3:
-        s = "".join(c * 2 for c in s)
-    if len(s) != 6:
-        raise ValueError(f"invalid hex color {color!r}")
-    return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4))
+def _parse_color(color):
+    """A hex code, with or without its #, or a name such as white."""
+    try:
+        return ImageColor.getrgb(f"#{color}" if re.fullmatch(r"[0-9a-fA-F]{3}|[0-9a-fA-F]{6}", color) else color)[:3]
+    except ValueError:
+        raise ValueError(f"invalid hex color {color!r}; use a code such as #ff6600 or a name such as white") from None
+
+
+def _resolution(image):
+    """The pixels per inch across and down of the picture as it is shown, or None when the file does not say.
+
+    Ask before the pixels load: Pillow turns a TIFF then, and drops the tag that says so.
+    """
+    try:
+        across, down = (float(n) for n in image.info["dpi"])
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    if not (1 < across < 65536 and 1 < down < 65536):       # 0 or 1 stands for "unknown" in many files
+        return None
+    return (down, across) if image.getexif().get(ExifTags.Base.Orientation, 1) in (5, 6, 7, 8) else (across, down)
+
+
+def _as_png_can_hold(image, colored):
+    """The picture in a mode that PNG has, with a profile that describes it. Colored: the result will be RGB."""
+    icc = image.info.get("icc_profile")
+    kind = {b"CMYK": "CMYK", b"GRAY": "L", b"Lab ": "LAB"}.get(icc[16:20]) if icc else None
+    gray = image.mode in ("1", "L", "LA") or image.mode.startswith("I")
+    if image.mode == "F":
+        image = image.convert("L")
+    if not colored and gray and kind in (None, "L"):
+        return image
+    if image.mode not in ("CMYK", "LAB") and kind is None:
+        return image
+    alpha = image.convert("RGBA").getchannel("A") if image.has_transparency_data else None
+    try:
+        # Only a profile of the same kind says something about these numbers.
+        source = ImageCms.ImageCmsProfile(io.BytesIO(icc)) if kind and (kind == image.mode or kind == "L" and gray) else None
+        if source is None and image.mode == "LAB":
+            source, kind = ImageCms.createProfile("LAB"), "LAB"
+        if source is not None:
+            image = ImageCms.profileToProfile(_to_8bit(image).convert(kind) if kind == "L" else image, source,
+                                              ImageCms.createProfile("sRGB"), outputMode="RGB")
+    except (ImageCms.PyCMSError, OSError):
+        pass                            # a damaged profile says nothing about the colours
+    image = _to_8bit(image).convert("RGB")
+    if alpha:
+        image.putalpha(alpha)
+    image.info.pop("icc_profile", None)
+    return image
+
+
+def _in_space(color, icc):
+    """The colour as numbers in the colour space of the photo, whose profile the result keeps."""
+    if not icc:
+        return color
+    try:
+        dot = ImageCms.profileToProfile(Image.new("RGB", (1, 1), color), ImageCms.createProfile("sRGB"),
+                                        ImageCms.ImageCmsProfile(io.BytesIO(icc)))
+    except (ImageCms.PyCMSError, OSError):
+        return color
+    return dot.getpixel((0, 0))
 
 
 def _parse_aspect(text):
@@ -95,11 +151,10 @@ def invoke(params):
     out_dir = params["output_dir"]
 
     with Image.open(src) as im:
+        resolution = _resolution(im)
         im.load()
-        im = ImageOps.exif_transpose(im)
-        if im.mode == "CMYK":  # PNG cannot hold CMYK, nor should RGB keep its profile
-            im = im.convert("RGB")
-            im.info.pop("icc_profile", None)
+        im = _as_png_can_hold(ImageOps.exif_transpose(im), colored=cap == "image.background.remove@1")
+        details = {"dpi": resolution} if resolution else {}     # so that the result prints as large as the photo
         mask = _predict_mask(im)
 
         if cap == "image.background.remove@1":
@@ -115,12 +170,15 @@ def invoke(params):
             # Keep whatever was already transparent in the input
             rgba.putalpha(ImageChops.darker(rgba.getchannel("A"), mask))
             if bgcolor:
-                bg = Image.new("RGBA", rgba.size, _parse_hex(bgcolor) + (255,))
+                icc = im.info.get("icc_profile")
+                bg = Image.new("RGBA", rgba.size, _in_space(_parse_color(bgcolor), icc) + (255,))
                 out_img = Image.alpha_composite(bg, rgba).convert("RGB")
+                if icc:
+                    details["icc_profile"] = icc
             else:
                 out_img = rgba
             out = os.path.join(out_dir, "cutout.png")
-            out_img.save(out, format="PNG")
+            out_img.save(out, format="PNG", **details)
             return {"outputs": {"image": {"path": out, "format": "png",
                                           "props": {"width": out_img.width, "height": out_img.height, "mode": out_img.mode}}}}
 
@@ -133,7 +191,7 @@ def invoke(params):
             if invert:
                 mask = mask.point(lambda v: 255 - v)
             out = os.path.join(out_dir, "mask.png")
-            mask.save(out, format="PNG")
+            mask.save(out, format="PNG", **details)
             return {"outputs": {"mask": {"path": out, "format": "png",
                                          "props": {"width": mask.width, "height": mask.height, "mode": mask.mode}}}}
 
@@ -172,7 +230,7 @@ def invoke(params):
 
             cropped = im.crop((x0, y0, max(x0 + 1, x1), max(y0 + 1, y1)))
             out = os.path.join(out_dir, "subject.png")
-            cropped.save(out, format="PNG")
+            cropped.save(out, format="PNG", **details)
             return {"outputs": {"image": {"path": out, "format": "png",
                                           "props": {"width": cropped.width, "height": cropped.height, "mode": cropped.mode}}}}
 

@@ -230,6 +230,8 @@ class MCP:
                     "steps": [_step(s, explain, self.registry) for s in result["steps"]]}
             if several:
                 item["outputs"] = made
+            if warnings := result.get("warnings", []):
+                item["warnings"] = warnings
             outputs.append(item)
         return {"target": target, "results": outputs,
                 "steps_run": sum(len(r["steps"]) for r in outputs),
@@ -326,7 +328,7 @@ class _BadParams(Exception):
 
 
 def _step(step, explain, registry):
-    keep = ("index", "block_id", "version", "settings", "depth", "parent", "cached", "seconds")
+    keep = ("index", "block_id", "version", "settings", "depth", "parent", "cached", "seconds", "warnings")
     item = {k: step[k] for k in keep if k in step}
     if explain:
         impls = registry.block(step["block_id"])["implementations"]

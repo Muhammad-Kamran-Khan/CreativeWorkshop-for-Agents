@@ -28,6 +28,7 @@ entry: src/adapter.py
 fusable: false
 
 bindings:
+  - audio.analyze.clipping@1
   - audio.analyze.loudness@1
   - audio.analyze.silence@1
   - audio.analyze.spectrogram@1
@@ -57,44 +58,73 @@ bindings:
   - audio.restore.dehum@1
   - audio.restore.denoise@1
   - audio.synthesize.tone@1
+  - image.effects.camera-move@1
+  - video.analyze.color-look-blueprint@1
+  - video.analyze.compare-quality@1
+  - video.analyze.color-scopes@1
   - video.analyze.detect-scenes@1
+  - video.analyze.edit-blueprint@1
+  - video.analyze.find-clips@1
+  - video.analyze.review-flags@1
+  - video.analyze.shot-overlap@1
   - video.analyze.social-ready@1
+  - video.analyze.sound-blueprint@1
   - video.audio.extract@1
+  - video.audio.match-mix@1
   - video.audio.mix-in@1
   - video.audio.mute@1
   - video.audio.replace@1
   - video.color.adjust@1
+  - video.color.match-look@1
+  - video.color.spotlight@1
   - video.color.apply-lut@1
   - video.composite.overlay@1
+  - video.composite.green-screen@1
   - video.composite.stack@1
   - video.composite.text-overlay@1
+  - video.effects.camera-move@1
   - video.effects.fade@1
   - video.effects.hide-areas@1
   - video.encode.change-frame-rate@1
   - video.encode.compress@1
+  - video.encode.package-stream@1
   - video.format.convert@1
   - video.format.to-animation@1
+  - video.restore.clean-up@1
   - video.frames.assemble@1
   - video.frames.contact-sheet@1
   - video.frames.extract@1
   - video.frames.thumbnail@1
+  - video.frames.to-sprite-sheet@1
   - video.generate.audiogram@1
   - video.stabilize.deshake@1
   - video.subtitle.add-track@1
   - video.subtitle.burn-in@1
   - video.subtitle.convert@1
+  - video.subtitle.sync@1
+  - video.timeline.apply-edit-blueprint@1
+  - video.timeline.auto-clip@1
   - video.timeline.change-speed@1
+  - video.timeline.chapters@1
+  - video.timeline.speed-ramp@1
   - video.timeline.concat@1
+  - video.timeline.loop@1
+  - video.timeline.reverse@1
+  - video.timeline.replace-range@1
+  - video.timeline.slow-motion@1
   - video.timeline.cut-out@1
+  - video.timeline.freeze-frame@1
   - video.timeline.split@1
+  - video.timeline.split-scenes@1
   - video.timeline.trim@1
   - video.transform.crop@1
+  - video.transform.flatten-360@1
   - video.transform.reframe@1
   - video.transform.rotate@1
   - video.transform.scale@1
   - video.transition.crossfade@1
 
-version: 0.7.0
+version: 0.11.0
 status: experimental
 license: Apache-2.0
 maintainers: []

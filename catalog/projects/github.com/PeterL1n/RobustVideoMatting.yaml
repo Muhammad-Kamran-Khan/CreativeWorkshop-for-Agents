@@ -15,8 +15,8 @@ activity:
   last_push: '2024-04-02'
   latest_release: v1.0.0
   archived: false
-status: triaged
-could_add:
+status: integrated
+selected_for:
 - video.segment.remove-background
 notes: 'video: Best known video matting model; GPL-3.0 and inactive since 2024.'
 risks: GPL, unmaintained

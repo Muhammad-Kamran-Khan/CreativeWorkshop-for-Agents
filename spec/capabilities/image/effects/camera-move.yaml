@@ -1,0 +1,64 @@
+capability: image.effects.camera-move
+version: 1.0.0
+summary: Make a video from an image with a directed camera move, such as a crash zoom, whip pan, handheld shake, dutch angle, fisheye, or a custom camera path.
+inputs:
+  image: { type: Image, primary: true }
+outputs:
+  video: { type: Video, primary: true, description: "MP4 with the camera move, keeping the picture size" }
+settings:
+  preset:
+    type: string
+    enum:
+    - crash-zoom-in
+    - crash-zoom-out
+    - dolly-in
+    - dolly-out
+    - punch-in
+    - whip-pan-left
+    - whip-pan-right
+    - pan-left
+    - pan-right
+    - tilt-up
+    - tilt-down
+    - handheld
+    - dutch-angle
+    - fisheye
+    - custom-path
+    default: crash-zoom-in
+    description: >-
+      the camera move. crash zooms snap in the last or first moments, dolly moves glide across the
+      whole clip, punch-in jumps closer in the first fifth and holds, whip pans sweep sideways with
+      motion blur, pans and tilts drift slowly, handheld adds a gentle shake, dutch-angle tilts the
+      horizon, fisheye bends the picture like a wide lens, and custom-path follows keyframes
+  strength:
+    type: number
+    minimum: 0
+    maximum: 1
+    default: 0.5
+    description: how far the move goes, from 0 (almost still) to 1 (the full move)
+  easing:
+    type: string
+    enum: [linear, ease-in, ease-out, ease-in-out, expo-in, expo-out]
+    description: how the move speeds up and slows down; crash zooms and whip pans use their own timing unless this is changed
+  duration:
+    type: number
+    minimum: 0.2
+    maximum: 60
+    default: 3
+    description: seconds to hold a still picture; an animated image keeps its own length
+  fps:
+    type: number
+    minimum: 1
+    maximum: 120
+    default: 30
+    description: frames per second of the output; animation with changing frame timing is evened out to this rate
+  keyframes:
+    type: array
+    default: []
+    description: >-
+      custom-path only. A list of 2 to 64 camera positions, or that list as JSON text.
+      Each position has t (seconds from the start), and optionally x and y (where the camera looks,
+      as shares of the picture from 0 to 1, default 0.5), zoom (1 to 8, default 1) and rotation
+      (degrees clockwise, -45 to 45, default 0). Times must increase. The camera glides between
+      positions with the chosen easing and holds before the first and after the last.
+deterministic: true

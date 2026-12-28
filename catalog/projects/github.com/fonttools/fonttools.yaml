@@ -27,5 +27,6 @@ selected_for:
 - font.instance.static
 - font.merge.combine
 - font.subset.characters
+- vector.convert.icon-font
 notes: 'vector-design-font: Anchor for fonts: the reference library for reading, subsetting, converting,
   instancing and merging OpenType.'

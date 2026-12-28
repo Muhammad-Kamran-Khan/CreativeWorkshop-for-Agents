@@ -1,0 +1,139 @@
+"""Manifold provider: speaks provider-protocol@1 and turns SVG artwork into solid 3D models."""
+import importlib.metadata
+import json
+import os
+import re
+import sys
+
+import numpy as np
+from manifold3d import Manifold, OpType
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))      # tools run isolated: name our own folder
+import artwork  # noqa: E402
+import solid  # noqa: E402
+
+PROVIDER = "manifold"
+
+
+def _color(text):
+    if not re.fullmatch(r"#[0-9a-fA-F]{6}", text):
+        raise ValueError(f"base_color {text!r} is not a hex colour such as #1a1a1a")
+    return artwork.rgb(text)
+
+
+def _hex(color):
+    return "#{:02x}{:02x}{:02x}".format(*color)
+
+
+def convert_mesh(inp, s, out_dir):
+    fmt, style, base = s.get("format", "glb"), s.get("layers", "raised"), s.get("base", "none")
+    areas, tolerance, notes = artwork.read(inp, out_dir, s.get("background", "keep"))
+
+    # Millimetres, centred, with y up instead of down. The back lies on z = 0 and the picture faces +z:
+    # it stands facing the viewer where y is up, and lies face up on the plate where z is up.
+    whole = artwork.join(area for area, _, _ in areas)
+    x0, y0, x1, y1 = whole.bounds()
+    scale = float(s.get("size", 100)) / max(x1 - x0, y1 - y0)
+    fine = tolerance * scale
+    place = ((scale, 0, -scale * (x0 + x1) / 2), (0, -scale, scale * (y0 + y1) / 2))
+    areas = [(area.transform(place), color, layer) for area, color, layer in areas]
+    whole = solid.clean(solid.closed(whole.transform(place), fine / 4), fine)
+    if style == "outline":
+        color = max(areas, key=lambda entry: entry[0].area())[1]
+        areas = [(solid.clean(solid.outer(whole), fine), color, 0)]
+    elif style == "flat":
+        flat = {}
+        for area, color, _ in areas:
+            flat.setdefault(color, []).append(area)
+        areas = [(artwork.join(parts), color, 0) for color, parts in flat.items()]
+    areas.sort(key=lambda entry: (entry[2], entry[1]))
+
+    depth, step = float(s.get("depth", 4)), float(s.get("step", 1))
+    floor, bodies = 0.0, []                 # (colour, area, bottom, top)
+    if base != "none":
+        floor = float(s.get("base_depth", 2))
+        color = _color(s.get("base_color", "#ffffff"))
+        slab = solid.plate(solid.outer(whole), base, float(s.get("base_margin", 4)), fine)
+        bodies.append((color, slab, 0.0, floor))
+
+    if fmt == "stl":
+        # One solid. Each level reaches down to the back and holds every level above it, so nothing is left hollow.
+        for level in sorted({layer for _, _, layer in areas}):
+            tier = solid.closed(artwork.join(area for area, _, layer in areas if layer >= level), fine / 4)
+            bodies.append((None, solid.clean(tier, fine), 0.0, floor + depth + level * step))
+        pieces = [solid.extrude(area, low, high) for _, area, low, high in bodies if not area.is_empty()]
+        solids = [(None, Manifold.batch_boolean(pieces, OpType.Add))]
+    else:
+        bodies += [(color, solid.clean(area, fine), floor, floor + depth + layer * step) for area, color, layer in areas]
+        by_color = {}
+        for color, area, low, high in bodies:
+            if area.is_empty():
+                continue
+            by_color.setdefault(color, []).append(solid.extrude(area, low, high))
+        solids = [(color, Manifold.batch_boolean(group, OpType.Add)) for color, group in by_color.items()]
+
+    parts = [("model" if color is None else _hex(color), color, solid.triangles(body))
+             for color, body in solids if not body.is_empty()]
+    if not parts:
+        raise ValueError("every shape in this SVG is too thin to stand as a solid")
+    path = solid.write(out_dir, fmt, parts)
+    pieces = 1 if base != "none" else len(whole.decompose())
+    if pieces > 1 and fmt != "glb":
+        notes.append(f"The model is in {pieces} separate pieces. Set base to contour or rectangle to hold them together")
+    corners = np.concatenate([points for _, _, (points, _) in parts])
+    width, height, thickness = (round(float(v), 3) for v in np.ptp(corners, axis=0))
+    props = {"width_mm": width, "height_mm": height, "depth_mm": thickness,
+             "colors": [name for name, color, _ in parts if color is not None], "pieces": pieces,
+             "faces": sum(len(faces) for _, _, (_, faces) in parts), "format": fmt, "bytes": os.path.getsize(path)}
+    if notes:
+        props["warnings"] = notes
+    return {"mesh": {"path": path, "format": fmt, "props": props}}
+
+
+HANDLERS = {"vector.convert.mesh": convert_mesh}
+
+
+def invoke(params):
+    cap = params["capability"].split("@")[0]
+    if cap not in HANDLERS:
+        raise LookupError(cap)
+    return {"outputs": HANDLERS[cap](params["inputs"]["vector"]["path"],
+                                     params.get("settings") or {}, params["output_dir"])}
+
+
+def describe(_params):
+    return {"provider": PROVIDER, "upstream_version": importlib.metadata.version("manifold3d"),
+            "bindings": [f"{k}@1" for k in HANDLERS]}
+
+
+METHODS = {"describe": describe, "invoke": invoke}
+
+
+def _error(request_id, code, message, fix):
+    return {"jsonrpc": "2.0", "id": request_id,
+            "error": {"code": -32000, "message": message,
+                      "data": {"code": code, "message": message, "fix": fix}}}
+
+
+def main():
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        req = json.loads(line)
+        rid = req.get("id")
+        method = METHODS.get(req.get("method"))
+        try:
+            if method is None:
+                resp = _error(rid, "protocol.unknown-method", f"unknown method {req.get('method')!r}", "use describe or invoke")
+            else:
+                resp = {"jsonrpc": "2.0", "id": rid, "result": method(req.get("params") or {})}
+        except LookupError as exc:
+            resp = _error(rid, "provider.unsupported", f"manifold does not implement {exc}", "check machine.yaml bindings")
+        except Exception as exc:
+            resp = _error(rid, "provider.failed", f"{type(exc).__name__}: {exc}", "check that the input is an SVG with filled or stroked shapes")
+        sys.stdout.write(json.dumps(resp) + "\n")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    main()

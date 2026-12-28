@@ -14,10 +14,18 @@ from compose import compose  # noqa: E402
 FIRST = {
     "resize image": "image.geometry.resize",
     "resize a photo": "image.geometry.resize",
+    "convert nef to png": "image.format.develop-raw",
+    "develop raw photo": "image.format.develop-raw",
     "make image smaller": ("image.geometry.resize", "image.compress.optimize", "image.compress.lossy",
                            "image.web.hero-compress", "image.compress.web-budget"),
     "merge pdfs": "document.pdf.merge",
     "combine pdf files": "document.pdf.merge",
+    "text to speech": "audio.generate.speech",
+    "make a voice-over from a script": "audio.generate.speech",
+    "read text aloud": "audio.generate.speech",
+    "convert text to audio": "audio.generate.speech",
+    "turn text into speech": "audio.generate.speech",
+    "voiceover": "audio.generate.speech",
     "make video vertical": ("video.transform.reframe", "video.transform.reframe-smart", "video.social.vertical-reel"),
     "blur faces in a video": "video.effects.blur-faces",
     "caption my video": ("video.subtitle.burn-in", "video.subtitle.add-track", "video.social.post-kit"),
@@ -34,8 +42,19 @@ FIRST = {
     "show media info": "media.probe.info",
     "trim video": "video.timeline.trim",
     "remove noise from audio": "audio.restore.denoise",
+    "clean up a voice recording": ("audio.restore.enhance-speech", "audio.podcast.clean-and-loud"),
+    "remove background noise from speech": "audio.restore.enhance-speech",
+    "separate vocals": "audio.separate.vocals",
+    "remove vocals from a song": "audio.separate.vocals",
+    "make an acapella": "audio.separate.vocals",
+    "split a song into stems": "audio.separate.stems",
+    "separate drums and bass": "audio.separate.stems",
+    "stem separation": "audio.separate.stems",
     "transcribe audio": ("audio.transcribe.speech", "audio.transcribe.subtitles"),
     "speech to text": "audio.transcribe.speech",
+    "convert speech to text": "audio.transcribe.speech",
+    "turn speech into text": "audio.transcribe.speech",
+    "voice to text": "audio.transcribe.speech",
     "plain text transcript": "audio.transcribe.text",
     "what language is spoken": "audio.transcribe.detect-language",
     "write subtitles from speech": "audio.transcribe.subtitles",
@@ -48,13 +67,19 @@ FIRST = {
     "lottie to mp4": "animation.render.video",
     "export lottie frames": "animation.render.frames",
     "rig a character": ("animation.character.rig-after-effects", "animation.rig-2d.from-layers"),
+    "render a 3d model": ("3d.render.still", "3d.render.turntable"),
+    "3d model thumbnail": "3d.render.still",
+    "turntable video": "3d.render.turntable",
     "fix stl for printing": ("3d.print.ready-mesh", "3d.mesh.repair"),
     "crop image": "image.geometry.crop",
+    "upscale image": "image.enhance.upscale",
+    "upscale a photo": "image.enhance.upscale",
+    "increase image resolution": "image.enhance.upscale",
     "black and white photo": ("image.adjust.grayscale", "image.adjust.threshold"),
     "image.filter.blur": "image.filter.blur",
     "seamless background pattern": "color.generate.pattern",
 }
-NOT_BUILT = ("upscale image", "separate vocals", "translate a pdf", "convert docx to pdf")
+NOT_BUILT = ("translate a pdf", "convert docx to pdf")
 
 
 class Search(unittest.TestCase):
@@ -69,6 +94,16 @@ class Search(unittest.TestCase):
         for query, wanted in FIRST.items():
             with self.subTest(query=query):
                 self.assertIn((self.ids(query) or ["nothing"])[0], (wanted,) if isinstance(wanted, str) else wanted)
+
+    def test_caption_requests_start_with_the_named_medium(self):
+        for query in ("caption my clip", "subtitle my video", "caption this footage"):
+            with self.subTest(query=query):
+                best = self.registry.search(query)[0]
+                primary = next(p for p in best["inputs"].values() if p.get("primary"))
+                self.assertEqual(primary["type"], "Video")
+                self.assertIn(best["id"], FIRST["caption my video"])
+        self.assertEqual(self.ids("convert subtitles")[0], "video.subtitle.convert")
+        self.assertEqual(self.ids("sync subtitles with video")[0], "video.subtitle.sync")
 
     def test_a_request_nothing_covers_finds_nothing(self):
         for query in NOT_BUILT:

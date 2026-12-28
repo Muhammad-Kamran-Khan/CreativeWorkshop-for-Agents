@@ -18,4 +18,5 @@ settings:
     type: string
     default: owner-secret
     description: owner password for permissions
-deterministic: true
+# Encryption uses fresh random values on each run. Never reuse an earlier output.
+deterministic: false

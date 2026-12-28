@@ -1,0 +1,2 @@
+zxing-cpp==3.2.3
+pillow==13.0.0

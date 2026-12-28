@@ -1,0 +1,20 @@
+recipe: audio.master.streaming-delivery-kit
+version: 1.0.0
+summary: Make a streaming-target audio master and MP3 listening copy, with source and delivered loudness measurements, source clipping flags, and a waveform.
+inputs: { recording: Audio }
+outputs:
+  master:          { type: Audio, from: $master }
+  listening-copy:  { type: Audio, from: $preview }
+  source-loudness: { type: Data, from: $source-loudness }
+  source-clipping: { type: Data, from: $source-clipping }
+  master-loudness: { type: Data, from: $master-loudness }
+  delivered-loudness: { type: Data, from: $preview-loudness }
+  waveform:        { type: Image, from: $waveform }
+steps:
+  source-loudness: { use: audio.analyze.loudness, in: $inputs.recording }
+  source-clipping: { use: audio.analyze.clipping, in: $inputs.recording }
+  master: { use: audio.master.normalize, in: $inputs.recording, with: { target_lufs: -14, true_peak_db: -1.5 } }
+  preview: { use: audio.format.convert, in: $master, with: { format: mp3, bitrate: 192k } }
+  master-loudness:  { use: audio.analyze.loudness, in: $master }
+  preview-loudness: { use: audio.analyze.loudness, in: $preview }
+  waveform: { use: audio.analyze.waveform, in: $master, with: { width: 1200, height: 240 } }

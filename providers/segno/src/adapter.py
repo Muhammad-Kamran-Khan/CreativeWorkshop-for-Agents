@@ -1,6 +1,8 @@
 """segno provider: speaks provider-protocol@1 for vector QR code generation."""
+import codecs
 import json
 import os
+import re
 import sys
 
 import segno
@@ -8,9 +10,18 @@ import segno
 PROVIDER = "segno"
 
 
+def _read_text(path):
+    """PowerShell and Notepad also save UTF-16. Another encoding is not guessed: a wrong letter would only show after scanning."""
+    with open(path, "rb") as f:
+        data = f.read()
+    try:
+        return data.decode("utf-16" if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)) else "utf-8-sig")
+    except UnicodeDecodeError:
+        raise ValueError("the text is not in UTF-8. Save the file as UTF-8 and try again") from None
+
+
 def generate_qr(inp, s, out_dir):
-    with open(inp, encoding="utf-8-sig") as f:
-        payload = f.read().strip()
+    payload = _read_text(inp).replace("\r\n", "\n").strip()
     if not payload:
         raise ValueError("QR code text input is empty")
     err = str(s.get("error_correction", "M")).upper()
@@ -20,9 +31,17 @@ def generate_qr(inp, s, out_dir):
     light = str(s.get("light", "#ffffff"))
     if light.strip().lower() in ("transparent", "none"):
         light = None                    # draw no background at all
-    qr = segno.make_qr(payload, error=err)
+    try:
+        qr = segno.make_qr(payload, error=err)
+    except segno.DataOverflowError:
+        raise ValueError(f"the text is too long for a QR code at error correction {err} ({len(payload)} characters). "
+                         "Shorten it, choose L, or put the text online and encode its link") from None
     out = os.path.join(out_dir, "qr.svg")
     qr.save(out, scale=scale, border=border, dark=dark, light=light)
+    with open(out, encoding="utf-8") as f:
+        painted = re.findall(r'(?:fill|stroke)="([^"]*)"', f.read())      # the library writes equal colours alike
+    if light is not None and len(set(painted)) < 2:
+        raise ValueError(f"dark and light are both {dark}, so the QR code would be a blank square")
     w, h = qr.symbol_size(scale=scale, border=border)
     return {"vector": {"path": out, "format": "svg",
                        "props": {"format": "svg", "version": str(qr.version), "error": qr.error,
@@ -66,7 +85,7 @@ def main():
         except LookupError as exc:
             resp = _error(rid, "provider.unsupported", f"segno does not implement {exc}", "check machine.yaml bindings")
         except Exception as exc:
-            resp = _error(rid, "provider.failed", f"{type(exc).__name__}: {exc}", "check that the input text is non-empty")
+            resp = _error(rid, "provider.failed", f"{type(exc).__name__}: {exc}", "check the text and the colours")
         sys.stdout.write(json.dumps(resp) + "\n")
         sys.stdout.flush()
 

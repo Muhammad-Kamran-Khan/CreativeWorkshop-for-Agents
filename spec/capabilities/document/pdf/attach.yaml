@@ -1,0 +1,27 @@
+capability: document.pdf.attach
+version: 1.0.0
+summary: Put files inside a PDF as attachments, such as the spreadsheet behind a report or the data of an e-invoice.
+inputs:
+  document: { type: Document, primary: true }
+  file: { type: Any, description: "the file to put inside; it keeps its name" }
+outputs:
+  document: { type: Document, primary: true, description: "the same pages, with the files in the attachments panel of the PDF reader" }
+settings:
+  extra_files:
+    type: string
+    default: ""
+    description: "comma-separated paths to more files"
+  description:
+    type: string
+    default: ""
+    description: "a note that readers show next to the files"
+  role:
+    type: string
+    enum: [attachment, source, data, supplement, alternative]
+    default: attachment
+    description: "what the files are to the document: source is what it was made from, data is what its tables and charts show, alternative is the same content in another form, as in e-invoices"
+  open_panel:
+    type: boolean
+    default: false
+    description: "show the list of attachments when somebody opens the PDF"
+deterministic: true

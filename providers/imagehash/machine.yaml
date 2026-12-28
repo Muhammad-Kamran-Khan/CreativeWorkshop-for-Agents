@@ -20,9 +20,11 @@ entry: src/adapter.py
 fusable: false
 
 bindings:
+  - image.organize.deduplicate@1
   - image.analyze.perceptual-hash@1
+  - image.analyze.duplicates@1
 
-version: 0.1.1
+version: 0.3.0
 status: experimental
 license: Apache-2.0
 maintainers: []

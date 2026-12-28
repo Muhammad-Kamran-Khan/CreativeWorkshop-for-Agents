@@ -1,0 +1,19 @@
+recipe: image.product.alpha-delivery-kit
+version: 1.0.0
+summary: "Trim empty margins from transparent artwork, square it with transparent fill, and export reusable PNG and WebP sizes."
+inputs: { image: Image }
+outputs:
+  master-png: { type: Image, from: $master }
+  web-large: { type: Image, from: $large }
+  web-small: { type: Image, from: $small }
+  preview-properties: { type: Data, from: $props }
+steps:
+  trim: { use: image.geometry.trim, in: $inputs.image, with: {"tolerance":0} }
+  square: { use: image.geometry.pad, in: $trim, with: {"aspect":"1:1","color":"transparent"} }
+  room: { use: image.geometry.pad, in: $square, with: {"padding":24,"color":"transparent"} }
+  resize-master: { use: image.geometry.resize, in: $room, with: {"width":1024} }
+  master: { use: image.format.convert, in: $resize-master, with: {"format":"png"} }
+  large: { use: image.format.convert, in: $master, with: {"format":"webp","quality":92} }
+  resize-small: { use: image.geometry.resize, in: $master, with: {"width":256} }
+  small: { use: image.format.convert, in: $resize-small, with: {"format":"webp","quality":90} }
+  props: { use: image.analyze.properties, in: $master }

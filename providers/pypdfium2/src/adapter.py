@@ -1,26 +1,46 @@
 """pypdfium2 provider: speaks provider-protocol@1 for PDF text extraction and page rendering."""
+import ctypes
 import json
 import os
+import re
 import sys
+import unicodedata
 
 from PIL import Image
 import pypdfium2 as pdfium
+import pypdfium2.raw as pdfium_c
 
 PROVIDER = "pypdfium2"
+NONSPACE = re.compile(r"\S")
+RIGHT_TO_LEFT = ("R", "AL")
 
 
 def _parse_pages(spec, total):
-    if not str(spec).strip():
+    """The chosen pages, counted from 0. Understands the same words as the utilities that change a PDF."""
+    text = re.sub("[\u2010-\u2015]", "-", str(spec or "").strip().lower())     # phones and word processors change the dash
+    if not text:
         return list(range(total))
-    indices = []
-    for part in str(spec).split(","):
-        start, dash, end = part.strip().partition("-")
-        lo = int(start.strip() or 1)
-        hi = int(end.strip() or total) if dash else lo
-        if not (start or end) or not 1 <= lo <= hi <= total:
-            raise ValueError(f"invalid page selection {part!r} (PDF has {total} pages)")
-        indices.extend(range(lo - 1, hi))
-    return indices
+    picked = []
+    for part in text.split(","):
+        part = part.strip()
+        if part in ("odd", "even"):
+            start = 0 if part == "odd" else 1
+            picked.extend(range(start, total, 2))
+            continue
+        found = re.fullmatch(r"(\d+|l)?(?:\s*(-)\s*(\d+|l)?)?", part)
+        if not found or not (found[1] or found[3]):
+            what = f"cannot read the page {'range' if '-' in part else 'selection'} {part!r}" if part else "there is an empty page in the selection"
+            raise ValueError(f"{what}. Write pages and ranges with commas, such as 1,3-5. "
+                             "4- means page 4 to the end, l means the last page, and odd or even work too")
+        first, last = (total if end == "l" else int(end) if end else None for end in found.group(1, 3))
+        low = 1 if first is None else first
+        high = (total if last is None else last) if found[2] else low
+        if not 1 <= low <= high <= total:
+            raise ValueError(f"page selection {part!r} is out of range: this PDF has {total} page{'s' * (total != 1)}")
+        picked.extend(range(low - 1, high))
+    if not picked:
+        raise ValueError(f"page selection {str(spec)!r} matches no page: this PDF has {total} page{'s' * (total != 1)}")
+    return picked
 
 
 def _open(path):
@@ -37,6 +57,130 @@ def _clean(text):
     return text.replace("\r\n", "\n").replace("\x02", "-\n").strip()
 
 
+def _flipped(textpage, characters, word, start, end):
+    """Whether PDFium gives the letters of an Arabic, Urdu or Hebrew word from left to right.
+
+    characters has the PDFium index of every letter of the page's text. Where they do not fit, the word stays as it is.
+    """
+    indices = characters[start:end]
+    if [pdfium_c.FPDFText_GetUnicode(textpage, index) for index in indices] != [ord(letter) for letter in word]:
+        return False
+    line = pdfium_c.FS_MATRIX()       # also says how the text is turned on the page
+    if not pdfium_c.FPDFText_GetMatrix(textpage, indices[0], line):
+        return False
+    pens, middles = [], []       # how far along the line
+    for index in indices:
+        x, y = ctypes.c_double(), ctypes.c_double()
+        pdfium_c.FPDFText_GetCharOrigin(textpage, index, x, y)
+        left, bottom, right, top = textpage.get_charbox(index, loose=True)
+        pens.append(x.value * line.a + y.value * line.b)
+        middles.append((left + right) / 2 * line.a + (bottom + top) / 2 * line.b)
+    if sum(middles) < sum(pens):
+        return False        # a letter lies ahead of the pen, so in a page inside a page PDFium does not give its real place
+    # Two letters in one shape have the same pen position, but each has its part of the box.
+    steps = [pen_step if abs(pen_step) > 0.001 else middle_step for pen_step, middle_step in (
+        (pens[n] - pens[n - 1], middles[n] - middles[n - 1]) for n in range(1, len(pens)))]
+    return sum(step > 0 for step in steps) > sum(step < 0 for step in steps)
+
+
+def _marked_word(textpage, indices, run):
+    # PDFium can reverse parts of a word independently. A leading vowel lost its base.
+    matrix = pdfium_c.FS_MATRIX()
+    if len(indices) != len(run) or not pdfium_c.FPDFText_GetMatrix(textpage, indices[0], matrix):
+        return run
+
+    def along(n):
+        x, y = ctypes.c_double(), ctypes.c_double()
+        pdfium_c.FPDFText_GetCharOrigin(textpage, indices[n], x, y)
+        return x.value * matrix.a + y.value * matrix.b
+
+    return _reverse_clusters("".join(run[n] for n in sorted(range(len(run)), key=along)))
+
+
+def _reverse_clusters(run):
+    """Keep each vowel mark with its base when reversing the letters."""
+    clusters = []
+    for char in run:
+        if clusters and unicodedata.bidirectional(char) == "NSM":
+            clusters[-1] += char
+        else:
+            clusters.append(char)
+    return "".join(reversed(clusters))
+
+
+def _turn_words(textpage, text, places, drawn):
+    """Put the letters of flipped words in the order of reading. places and drawn have the index of every letter in text
+    and on the whole page."""
+    characters = [n for n in range(textpage.count_chars()) if pdfium_c.FPDFText_GetUnicode(textpage, n)]
+    letters, start = list(text), 0
+    while start < len(places):
+        end = start + 1
+        first = unicodedata.bidirectional(text[places[start]])
+        if first in RIGHT_TO_LEFT or first == "NSM":
+            while end < len(places) and places[end] == places[end - 1] + 1 and drawn[end] == drawn[end - 1] + 1 and (
+                    unicodedata.bidirectional(text[places[end]]) in (*RIGHT_TO_LEFT, "NSM")):
+                end += 1
+            word = slice(places[start], places[end - 1] + 1)
+            run = text[word]
+            lo, hi = drawn[start], drawn[end - 1] + 1
+            if first == "NSM" and any(unicodedata.bidirectional(c) in RIGHT_TO_LEFT for c in run):
+                letters[word] = _marked_word(textpage, characters[lo:hi], run)
+            elif first in RIGHT_TO_LEFT and end - start > 1 and _flipped(textpage, characters, run, lo, hi):
+                letters[word] = _reverse_clusters(run)
+        start = end
+    return "".join(letters)
+
+
+def _page_text(textpage):
+    """The text on a page, with a space between table cells. PDFium leaves it out when text is read by area.
+
+    Read as a whole the text has a break there, but also inside words with a raised or lowered letter, so the gap decides.
+    """
+    text = textpage.get_text_bounded()
+    if not text:
+        return ""
+    full = textpage.get_text_range().replace("\ufffe", "\x02")
+    turn = any(unicodedata.bidirectional(letter) in RIGHT_TO_LEFT for letter in text)
+    if full == text and not turn:
+        return _clean(text)
+    # The index API refers to UTF-16 code units.
+    if not full.isascii() and len(full.encode("utf-16-le")) != 2 * len(full):
+        return _clean(text)
+
+    visible = "".join(text.split())
+    drawn = list(NONSPACE.finditer(full))
+    if visible != "".join(full.split()):
+        # Bounded extraction omits glyphs entirely outside the page or crop box.
+        left, bottom, right, top = textpage.page.get_bbox()
+        visible_glyphs = []
+        for match in drawn:
+            index = pdfium_c.FPDFText_GetCharIndexFromTextIndex(textpage, match.start())
+            if index >= 0:
+                x0, y0, x1, y1 = textpage.get_charbox(index)
+                if x1 >= left and x0 <= right and y1 >= bottom and y0 <= top:
+                    visible_glyphs.append(match)
+        drawn = visible_glyphs
+        if visible != "".join(match.group() for match in drawn):
+            return _clean(text)
+
+    places = [match.start() for match in NONSPACE.finditer(text)]
+    if turn:
+        text = _turn_words(textpage, text, places, [match.start() for match in drawn])
+    parts, start = [], 0
+    for n in range(1, len(places)):
+        before, after = drawn[n - 1].start(), drawn[n].start()
+        if places[n] == places[n - 1] + 1 and after > before + 1 and full[before + 1:after].isspace():
+            before = pdfium_c.FPDFText_GetCharIndexFromTextIndex(textpage, before)
+            after = pdfium_c.FPDFText_GetCharIndexFromTextIndex(textpage, after)
+            if before < 0 or after < 0:
+                continue
+            _, low, right, high = textpage.get_charbox(before, loose=True)
+            if textpage.get_charbox(after, loose=True)[0] - right > (high - low) / 2:
+                parts.append(text[start:places[n]])
+                start = places[n]
+    return _clean(" ".join([*parts, text[start:]]))
+
+
 def extract_text(inp, s, out_dir):
     pdf = _open(inp)
     try:
@@ -47,7 +191,7 @@ def extract_text(inp, s, out_dir):
             page = pdf[idx]
             tp = page.get_textpage()
             try:
-                chunks.append(_clean(tp.get_text_bounded()))
+                chunks.append(_page_text(tp))
             finally:
                 tp.close()
                 page.close()

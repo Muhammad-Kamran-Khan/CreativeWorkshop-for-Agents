@@ -13,8 +13,8 @@ settings:
   corners:
     type: string
     default: ''
-    description: four source corner coordinates as x1,y1;x2,y2;x3,y3;x4,y4 (TL,TR,BR,BL); blank applies a gentle 5% inset
-      straighten
+    description: four source corner coordinates as x1,y1;x2,y2;x3,y3;x4,y4 (TL,TR,BR,BL), in pixels or as parts from 0 to 1;
+      blank applies a gentle 5% inset straighten
   width:
     type: integer
     minimum: 0

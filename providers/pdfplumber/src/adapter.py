@@ -3,7 +3,9 @@ import csv
 import importlib.metadata
 import json
 import os
+import re
 import sys
+import unicodedata
 from collections import Counter
 
 import pdfplumber
@@ -16,25 +18,30 @@ PROVIDER = "pdfplumber"
 
 
 def _parse_pages(spec, total):
-    raw = str(spec or "").strip()
-    if not raw:
+    """The chosen pages, counted from 1. Understands the same words as the utilities that change a PDF."""
+    text = re.sub("[\u2010-\u2015]", "-", str(spec or "").strip().lower())     # phones and word processors change the dash
+    if not text:
         return list(range(1, total + 1))
     picked = []
-    for part in raw.split(","):
+    for part in text.split(","):
         part = part.strip()
-        if not part:
-            raise ValueError("empty page in selection")
-        if "-" in part:
-            a, b = part.split("-", 1)
-            lo, hi = int(a or 1), int(b or total)
-            if not (a or b) or lo < 1 or hi > total or lo > hi:
-                raise ValueError(f"page range {part!r} out of bounds for {total}-page PDF")
-            picked.extend(range(lo, hi + 1))
-        else:
-            p = int(part)
-            if p < 1 or p > total:
-                raise ValueError(f"page {p} out of bounds for {total}-page PDF")
-            picked.append(p)
+        if part in ("odd", "even"):
+            start = 0 if part == "odd" else 1
+            picked.extend(range(start + 1, total + 1, 2))
+            continue
+        found = re.fullmatch(r"(\d+|l)?(?:\s*(-)\s*(\d+|l)?)?", part)
+        if not found or not (found[1] or found[3]):
+            what = f"cannot read the page {'range' if '-' in part else 'selection'} {part!r}" if part else "there is an empty page in the selection"
+            raise ValueError(f"{what}. Write pages and ranges with commas, such as 1,3-5. "
+                             "4- means page 4 to the end, l means the last page, and odd or even work too")
+        first, last = (total if end == "l" else int(end) if end else None for end in found.group(1, 3))
+        low = 1 if first is None else first
+        high = (total if last is None else last) if found[2] else low
+        if not 1 <= low <= high <= total:
+            raise ValueError(f"page selection {part!r} is out of range: this PDF has {total} page{'s' * (total != 1)}")
+        picked.extend(range(low, high + 1))
+    if not picked:
+        raise ValueError(f"page selection {str(spec)!r} matches no page: this PDF has {total} page{'s' * (total != 1)}")
     return picked
 
 
@@ -84,23 +91,226 @@ def _inside(char, box):
     return box[0] <= x < box[2] and box[1] <= y < box[3]
 
 
-def _cell_text(chars):
+def _direction(text):
+    """The Unicode class that decides which way a letter is read: L, R or AL, EN and AN for numbers, and so on."""
+    return next((k for k in map(unicodedata.bidirectional, text) if k not in ("", "NSM", "BN")), "ON")
+
+
+def _right_to_left(chars):
+    return any(_direction(c["text"]) in RIGHT for c in chars)
+
+
+def _letter(text):
+    """A letter as it is typed. Fonts have another code for every shape that an Arabic letter takes in a word."""
+    if "\ufb00" <= text[:1] <= "\ufdef" or "\ufe70" <= text[:1] <= "\ufefe":
+        return unicodedata.normalize("NFKC", text).strip()      # a vowel sign on its own comes with a space
+    return text
+
+
+RIGHT, NUMBER = ("R", "AL"), ("EN", "AN")
+MIRRORED = dict(zip("()[]{}<>\u00ab\u00bb", ")(][}{><\u00bb\u00ab"))
+
+
+def _number_start(kinds, end, after):
+    """Where the number that ends here starts: 12.50 and 01/02/2024 are one number each.
+
+    After an Arabic letter or in Arabic digits, 50% and 10-20 are drawn as separate pieces. After a Hebrew letter they
+    are not.
+    """
+    signs = after != "AL" and next((k for k in reversed(kinds[:end]) if k != "ET"), "") == "EN"
+    start = end
+    while start and signs and kinds[start - 1] == "ET":
+        start -= 1
+    while start:
+        if kinds[start - 1] in NUMBER:
+            start -= 1
+        elif start > 1 and start < end and kinds[start - 2] in NUMBER and kinds[start] in NUMBER and (
+                kinds[start - 1] == "CS" or signs and kinds[start - 1] == "ES"):
+            start -= 2
+        else:
+            break
+    while start and signs and kinds[start - 1] == "ET":
+        start -= 1
+    return start
+
+
+def _in_pairs(line):
+    """Whether every bracket opens before it closes."""
+    depth = 0
+    for text in line:
+        depth += (text in "([{\u00ab") - (text in ")]}\u00bb")
+        if depth < 0:
+            return False
+    return depth == 0
+
+
+def _from_the_right(line):
+    """The letters of a right-to-left line as they are typed.
+
+    Brackets in it look mirrored. Some programs store how a bracket looks, and others which one it is.
+    """
+    as_stored, turned = _typed(line, {}), _typed(line, MIRRORED)
+    return as_stored if _in_pairs(as_stored) and not _in_pairs(turned) else turned
+
+
+def _typed(line, mirrored):
+    """The letters of a right-to-left line in the order of reading. Numbers and Latin words in it run to the right."""
+    kinds = [_direction(text) for text in line]
+    typed, after, end = [], "R", len(line)
+    while end:
+        start = end - 1
+        last = start
+        while last and kinds[last] == "ET":
+            last -= 1
+        if kinds[last] in ("L", *NUMBER):
+            # 15 belongs to iPhone 15. Arabic digits never belong to a Latin word.
+            left = next((i for i in range(last, -1, -1) if kinds[i] in (*RIGHT, "AN")), -1) + 1
+            latin = [i for i in range(left, last + 1) if kinds[i] == "L"]
+            if latin and (kinds[last] != "L" or last == end - 1):
+                start, after = latin[0], "L"
+                if start > left and kinds[start - 1] in NUMBER:     # 3x
+                    start = _number_start(kinds, start, "AL")
+            elif last == end - 1 or kinds[last] == "EN" and after != "AL":
+                start = _number_start(kinds, end, after)
+        elif kinds[start] in RIGHT:
+            after = kinds[start]
+        typed += line[start:end] if end - start > 1 else [mirrored.get(line[start], line[start])]
+        end = start
+    return typed
+
+
+def _from_the_left(line):
+    """The letters of a left-to-right line as they are typed. Arabic or Hebrew words in it run to the left."""
+    kinds = [_direction(text) for text in line]
+    arabic = (*RIGHT, "AN")
+    typed, start = [], 0
+    while start < len(line):
+        end = start + 1
+        if kinds[start] in arabic:
+            stop = next((i for i in range(start, len(line)) if kinds[i] == "L"), len(line))
+            end = max(i for i in range(start, stop) if kinds[i] in arabic) + 1
+        typed += _from_the_right(line[start:end]) if kinds[start] in arabic else line[start:end]
+        start = end
+    return typed
+
+
+# A sign that stands before its word, as in ".Name" or "%5", tells that the line was read from the wrong side.
+MISPLACED = re.compile(r"(?:^|\s)[.,:;!?\u060c\u061b\u061f]|(?:^|[\s(])[%\u066a]\d")
+
+
+def _as_typed(line, to_the_left):
+    """The letters of a line, given from left to right, in the order of typing."""
+    kinds = set(map(_direction, line))
+    if not kinds.intersection(RIGHT):
+        return "".join(line)
+    ways = ["".join(_from_the_right(line)), "".join(_from_the_left(line))]
+    if not to_the_left:
+        ways.reverse()
+    return min(ways, key=lambda text: len(MISPLACED.findall(text)))
+
+
+def _baseline(char):
+    x, y = char["matrix"][4:]
+    return (-y, x, y, -x)[_turns(char)]
+
+
+def _height(char):
+    return char["bottom"] - char["top"]
+
+
+def _lines(chars):
+    """The letters of every line of a cell.
+
+    Numbers are often in another font, so only the line that the letters stand on is the same. The letters of an Urdu
+    word step down to it, by less than the distance to the next line.
+    """
+    lines, last = [], None
+    for char in sorted(chars, key=_baseline):
+        if last is None or _baseline(char) - _baseline(last) > 0.35 * min(_height(char), _height(last)):
+            lines.append([])
+        lines[-1].append(char)
+        last = char
+    kept = []
+    for line in lines:      # a small raised or lowered number, as in m\u00b2, belongs to the line that it stands in
+        kept.append(line)
+        while len(kept) > 1 and _stands_in(*sorted(kept[-2:], key=lambda row: max(map(_height, row)))):
+            kept[-2:] = [kept[-2] + kept[-1]]
+    return kept
+
+
+def _stands_in(small, line):
+    if max(map(_height, small)) > 0.9 * max(map(_height, line)):
+        return False
+    top, bottom = min(c["top"] for c in line), max(c["bottom"] for c in line)
+    return all(top < (c["top"] + c["bottom"]) / 2 < bottom for c in small) and not any(
+        c["x0"] < other["x1"] - 0.5 and c["x1"] > other["x0"] + 0.5 for c in small for other in line if other["text"].strip())
+
+
+def _right_to_left_text(chars, to_the_left):
+    """The text of a cell with Arabic, Urdu or Hebrew. A PDF only says where each letter is, so the library reads it
+    backwards."""
+    text = []
+    for line in _lines([c for c in chars if c["text"]]):
+        line.sort(key=lambda c: c["x0"])
+        letters, marks, said, reached = [], [], [], None
+        for char in line:
+            letter = _letter(char["text"])
+            signs = [unicodedata.category(c) == "Mn" for c in letter]
+            if signs and (all(signs) or any(signs) and char["x1"] - char["x0"] < 0.1):
+                marks.append((char, letter))
+            else:
+                if reached is not None and char["x0"] - reached > 3:
+                    letters.append(None)
+                    said.append(" ")
+                letters.append(char)
+                said.append(letter)
+            reached = max(char["x1"], reached or char["x1"])
+        places = [i for i, letter in enumerate(letters) if letter]
+        for mark, sign in marks:      # vowel signs belong to the letter that they stand on
+            middle = (mark["x0"] + mark["x1"]) / 2
+            if places:
+                below = min(places, key=lambda i: max(letters[i]["x0"] - middle, middle - letters[i]["x1"]))
+                if mark["text"] != letters[below]["text"]:      # some programs name the letter again for its sign
+                    said[below] += sign
+        text.append(" ".join(_as_typed(said, to_the_left).split()))
+    return "\n".join(filter(None, text))
+
+
+def _runs_to_the_left(chars, cells):
+    """Whether a table is laid out from right to left: its Arabic or Hebrew cells then start at their right edge."""
+    votes = Counter()
+    for box in cells:
+        inside = [c for c in chars if c["text"].strip() and _inside(c, box)]
+        if _right_to_left(inside):
+            space = min(c["x0"] for c in inside) - box[0] - box[2] + max(c["x1"] for c in inside)
+            votes[(space > 3) - (space < -3)] += 1
+    if votes[1] != votes[-1]:
+        return votes[1] > votes[-1]
+    directions = Counter(_direction(c["text"]) for c in chars)
+    return directions["R"] + directions["AL"] > directions["L"]
+
+
+def _cell_text(chars, to_the_left=False):
     by_turns = {}
     for char in chars:
         by_turns.setdefault(_turns(char), []).append(char)
-    return "\n".join(extract_text([_turn_char(c, turns) for c in group] if turns else group)
-                     for turns, group in by_turns.items())
+    texts = []
+    for turns, group in by_turns.items():
+        upright = [_turn_char(c, turns) for c in group] if turns else group
+        texts.append(_right_to_left_text(upright, to_the_left) if _right_to_left(group) else extract_text(upright))
+    return "\n".join(texts)
 
 
 def _table_rows(table):
     """The table as it is read. The library reads every cell as if its text were upright."""
     chars = [c for c in table.page.chars if _inside(c, table.bbox)]
-    if not any(map(_turns, chars)):
+    if not any(map(_turns, chars)) and not _right_to_left(chars):
         return table.extract()
+    to_the_left = _right_to_left(chars) and _runs_to_the_left(chars, table.cells)
     text, votes = {}, Counter()
     for cell in table.cells:
         inside = [c for c in chars if _inside(c, cell)]
-        text[cell] = _cell_text(inside)
+        text[cell] = _cell_text(inside, to_the_left)
         votes.update(turns for turns, _ in Counter(map(_turns, inside)).most_common(1))
     # Sideways headings leave most cells upright; a sideways table does not.
     turns = next((t for t, count in votes.items() if count * 2 > votes.total()), 0)

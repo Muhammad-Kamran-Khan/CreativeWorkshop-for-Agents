@@ -1,7 +1,9 @@
 """xhtml2pdf provider: speaks provider-protocol@1 for HTML and CSS to PDF conversion."""
 import base64
+import codecs
 import importlib.metadata
 import io
+import itertools
 import json
 import logging
 import os
@@ -13,15 +15,29 @@ import unicodedata
 from urllib.parse import urlsplit
 
 from PIL import Image
+from reportlab import rl_config
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfgen import textobject
+from reportlab.platypus.flowables import Flowable
 from xhtml2pdf import context, files, parser, pisa, tags, xhtml2pdf_reportlab
 from xhtml2pdf.config.resources import ResourceAccessPolicy
+from xhtml2pdf.default import DEFAULT_CSS
 from xhtml2pdf.util import getSize
 
 logging.getLogger("xhtml2pdf").setLevel(logging.ERROR)
+# ReportLab writes the current time and a random ID into every PDF unless asked for repeatable output.
+rl_config.invariant = 1
 
 PROVIDER = "xhtml2pdf"
+
+# The renderer knows the elements of HTML 4. It ran later ones together in one line, and printed what a page hides.
+CSS = DEFAULT_CSS + """
+article, aside, details, dialog, figcaption, figure, footer, header, hgroup, legend, main, nav, search, section, summary {
+    display: block;
+}
+figure { margin: 1em 0; }
+[hidden], template, datalist { display: none; }
+"""
 
 
 # xhtml2pdf selects its printed-page canvas internally. Limit the override to one build.
@@ -198,6 +214,98 @@ def _svg_tag(undrawn):
     return InlineSvg
 
 
+class _Radio(Flowable):
+    def __init__(self, chosen):
+        super().__init__()
+        self.width = self.height = 10
+        self.chosen = chosen
+
+    def draw(self):
+        self.canv.circle(5, 5, 4.5)
+        if self.chosen:
+            self.canv.circle(5, 5, 2.5, fill=1)
+
+
+class _TextareaField(xhtml2pdf_reportlab.PmlInput):
+    def __init__(self, name, rows, cols, value, line_height):
+        self.requested_width = max(1, cols) * 5
+        self.requested_height = max(1, rows) * 15
+        self.line_height = line_height
+        super().__init__(name, width=self.requested_width, height=self.requested_height,
+                         default=value, multiline=int(rows > 1))
+
+    def wrap(self, available_width, available_height):
+        frame = getattr(self, "_frame", None)
+        if frame is None:
+            frame = getattr(getattr(self.canv, "_doctemplate", None), "frame", None)
+        # Leave room for the paragraph that holds the inline field.
+        if frame:
+            available_width = min(available_width, frame._aW)
+            available_height = max(1, frame._aH - self.line_height)
+        self.width = min(self.requested_width, available_width)
+        self.height = min(self.requested_height, available_height)
+        return super().wrap(available_width, available_height)
+
+
+def _form_tags():
+    """Draws the fields of a form as they are filled in on the page.
+
+    The renderer ticks a checkbox when it has a value, not when it is checked, and skips fields without a name.
+    """
+    numbers = itertools.count(1)
+    reserved = None
+
+    def named(tag):
+        nonlocal reserved
+        if tag.attr.name:
+            return
+        if reserved is None:
+            document = tag.node.ownerDocument
+            reserved = {node.getAttribute("name") for kind in ("input", "textarea", "select")
+                        for node in document.getElementsByTagName(kind)}
+        name = f"unnamed-field-{next(numbers)}"
+        while name in reserved:
+            name = f"unnamed-field-{next(numbers)}"
+        tag.attr["name"] = name
+
+    class Input(tags.pisaTagINPUT):
+        def end(self, c):
+            kind = self.node.getAttribute("type").strip().lower()
+            if kind in ("submit", "button", "reset"):
+                c.addFrag(f" {self.node.getAttribute('value')} ")
+                return
+            if kind in ("file", "image") or kind == "hidden" and not self.attr.name:
+                return
+            checked = self.node.hasAttribute("checked")
+            if kind == "radio":
+                c.addPara()
+                c.addStory(_Radio(checked))
+                c.addPara()
+                return
+            if kind == "checkbox":
+                self.attr["value"] = "Yes" if checked else ""
+            elif kind == "password":
+                self.attr["value"] = "*" * len(self.node.getAttribute("value"))
+            named(self)
+            super().end(c)
+
+    class TextArea(tags.pisaTagTEXTAREA):
+        def end(self, c):
+            named(self)
+            super().end(c)
+
+        def _render(self, c, attr):
+            c.addStory(_TextareaField(attr.name, int(attr.rows), int(attr.cols), tags.nodeText(self.node),
+                                      max(15, c.frag.fontSize)))
+
+    class Select(tags.pisaTagSELECT):
+        def end(self, c):
+            named(self)
+            super().end(c)
+
+    return {"pisaTagINPUT": Input, "pisaTagTEXTAREA": TextArea, "pisaTagSELECT": Select}
+
+
 def _undrawn_tag(undrawn):
     """Stands in for elements the renderer skips. It is only created for those the page displays."""
     class Undrawn(tags.pisaTag):
@@ -219,29 +327,59 @@ def _require_resources(missing, undrawn, log):
         raise MissingResource("conversion stopped because an image on the page cannot be read")
 
 
+_CHARSET = re.compile(rb"""<meta[^>]+charset\s*=\s*["']?\s*([\w.:-]+)""", re.I)
+
+
+def _read_page(path, encoding):
+    """The text of a page. Prefer a byte-order mark, an explicit legacy encoding, valid UTF-8, then the declared charset."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if data.startswith(codecs.BOM_UTF8):
+        return data.decode("utf-8-sig", "replace")
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16", "replace")
+    try:
+        name = codecs.lookup(encoding).name
+    except LookupError:  # would otherwise be reported as an unimplemented capability
+        raise ValueError(f"unknown encoding {encoding!r}, use a name such as utf-8, utf-16 or latin-1") from None
+    if name != "utf-8":
+        return data.decode(name, "replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        pass
+    declared = _CHARSET.search(data[:4096])
+    try:
+        name = codecs.lookup(declared[1].decode("ascii")).name if declared else "cp1252"
+        # Pages that name Latin-1 or ASCII are read as Windows-1252, which adds curly quotes and the euro sign.
+        return data.decode("cp1252" if name in ("iso8859-1", "ascii") else name, "replace")
+    except LookupError:
+        return data.decode("cp1252", "replace")
+
+
 def html_to_pdf(inp, s, out_dir):
     enc = str(s.get("encoding", "utf-8")).strip() or "utf-8"
-    try:
-        with open(inp, encoding=enc, errors="replace") as f:
-            html_text = f.read()
-    except LookupError:  # would otherwise be reported as an unimplemented capability
-        raise ValueError(f"unknown encoding {enc!r}, use a name such as utf-8, utf-16 or latin-1") from None
+    html_text = _read_page(inp, enc)
     out = os.path.join(out_dir, "document.pdf")
     missing, unloaded, undrawn = set(), {}, set()
     with tempfile.TemporaryDirectory(dir=out_dir) as tmp:
         staged = os.path.join(tmp, "document.pdf")
         with open(staged, "wb") as dst, _RENDER_LOCK:
             original = xhtml2pdf_reportlab.MarkedCanvas
+            form = _form_tags()
+            plain_form = {name: vars(parser)[name] for name in form}
             try:
                 xhtml2pdf_reportlab.MarkedCanvas = _checked_canvas(missing)
                 context.getFile = _checked_files(unloaded)
                 parser.pisaTagSVG = _svg_tag(undrawn)
+                vars(parser).update(form)
                 parser.pisaTagOBJECT = parser.pisaTagEMBED = _undrawn_tag(undrawn)
                 policy = ResourceAccessPolicy(allow_remote=False, base_dir=None)
-                status = pisa.CreatePDF(html_text, dest=dst, encoding=enc, resource_policy=policy)
+                status = pisa.CreatePDF(html_text, dest=dst, encoding="utf-8", resource_policy=policy, default_css=CSS)
             finally:
                 xhtml2pdf_reportlab.MarkedCanvas = original
                 context.getFile = files.getFile
+                vars(parser).update(plain_form)
                 for name in ("pisaTagSVG", "pisaTagOBJECT", "pisaTagEMBED"):
                     vars(parser).pop(name, None)
         if status.err:

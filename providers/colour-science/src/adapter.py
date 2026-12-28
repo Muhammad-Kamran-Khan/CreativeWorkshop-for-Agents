@@ -16,17 +16,39 @@ PROVIDER = "colour-science"
 BLOCK = 1 << 18     # pixels graded at a time: the interpolation needs about 450 bytes for each
 
 
+READABLE = (".cube", ".spi3d", ".spi1d", ".csp")
+
+
+def _lut_text(data):
+    """The reader takes only UTF-8, and an invisible mark at the start for data. Titles are written in any encoding."""
+    if data.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return data.decode("utf-16", "replace")
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return data.decode("cp1252", "replace")
+
+
 def _read_lut(path):
-    """Editors on Windows may put an invisible mark at the start of a text file, which the reader takes for data."""
+    name = os.path.basename(path)
+    kind = os.path.splitext(name)[1].lower()
+    if kind not in READABLE:
+        raise ValueError(f"cannot read a LUT in the format of {name!r}. Export the look as one of: {', '.join(READABLE)}")
     with open(path, "rb") as f:
-        data = f.read()
-    if not data.startswith(codecs.BOM_UTF8):
-        return colour.read_LUT(path)
+        text = _lut_text(f.read())
     with tempfile.TemporaryDirectory() as tmp:
-        copy = os.path.join(tmp, os.path.basename(path))
-        with open(copy, "wb") as f:
-            f.write(data[len(codecs.BOM_UTF8):])
-        return colour.read_LUT(copy)
+        copy = os.path.join(tmp, "look" + kind)
+        with open(copy, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
+        try:
+            lut = colour.read_LUT(copy)
+        except Exception as exc:
+            raise ValueError(f"the LUT {name!r} is damaged or incomplete. Export or download it again") from exc
+    # A value that is not a number would come out as black.
+    for step in lut.sequence if isinstance(lut, colour.LUTSequence) else [lut]:
+        if hasattr(step, "table") and not (np.isfinite(step.table).all() and np.isfinite(step.domain).all()):
+            raise ValueError(f"the LUT {name!r} holds values that are not numbers. Export or download it again")
+    return lut
 
 
 def _grade(lut, image, strength):
@@ -79,8 +101,8 @@ def _build_preset_lut(preset, size=17, strength=1.0):
 
 
 def lut_create(inp, s, out_dir):
-    with open(inp, encoding="utf-8-sig") as f:
-        overrides = json.load(f)
+    with open(inp, "rb") as f:
+        overrides = json.loads(f.read())      # finds out by itself whether it is UTF-8 or UTF-16
     if not isinstance(overrides, dict):
         raise ValueError("LUT spec must be a JSON object")
     preset = overrides.get("preset", s.get("preset", "warm"))
@@ -108,6 +130,9 @@ def lut_convert(inp, s, out_dir):
     is_3d = isinstance(lut, colour.LUT3D)
     if (fmt == "spi3d" and not is_3d) or (fmt == "spi1d" and is_3d):
         raise ValueError(f"{fmt} cannot hold a {'3D' if is_3d else '1D'} LUT: choose cube or csp")
+    if fmt == "spi3d" and not np.array_equal(lut.domain, [[0, 0, 0], [1, 1, 1]]):
+        low, high = lut.domain.min(), lut.domain.max()
+        raise ValueError(f"spi3d only takes colours from 0 to 1, but this LUT covers {low:g} to {high:g}: choose cube or csp")
     out = os.path.join(out_dir, f"converted.{fmt}")
     colour.write_LUT(lut, out)
     size = int(getattr(lut, "size", 0))

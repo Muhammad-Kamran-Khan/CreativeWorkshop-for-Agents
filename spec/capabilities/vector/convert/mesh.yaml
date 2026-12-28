@@ -1,0 +1,19 @@
+capability: vector.convert.mesh
+version: 1.0.0
+summary: Turn a logo, icon or lettering from an SVG into a solid 3D model, with colours, for rendering or 3D printing.
+inputs:
+  vector: { type: Vector, primary: true }
+outputs:
+  mesh: { type: Mesh, primary: true }
+settings:
+  size: { type: number, minimum: 1, maximum: 2000, default: 100, description: "longest side of the artwork in millimetres, without the base" }
+  depth: { type: number, minimum: 0.1, maximum: 500, default: 4, description: "thickness of the artwork in millimetres" }
+  layers: { type: string, enum: [raised, flat, outline], default: raised, description: "raised lifts each shape above the one it is drawn on, flat keeps every colour at one height, outline makes one solid from the outer shape" }
+  step: { type: number, minimum: 0.05, maximum: 100, default: 1, description: "how far a raised shape stands above the one below it, in millimetres" }
+  background: { type: string, enum: [keep, remove], default: keep, description: "remove leaves out a plain shape that fills the whole picture behind the artwork" }
+  base: { type: string, enum: [none, rectangle, contour], default: none, description: "a plate behind the artwork that holds separate letters together; contour follows the outer shape" }
+  base_margin: { type: number, minimum: 0, maximum: 500, default: 4, description: "how far the base reaches past the artwork, in millimetres" }
+  base_depth: { type: number, minimum: 0.1, maximum: 500, default: 2, description: "thickness of the base in millimetres" }
+  base_color: { type: string, default: "#ffffff", description: "colour of the base, such as #1a1a1a" }
+  format: { type: string, enum: [glb, 3mf, stl], default: glb, description: "glb for rendering, 3mf for printing in several colours, stl for printing in one" }
+deterministic: true

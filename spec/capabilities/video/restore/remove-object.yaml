@@ -1,0 +1,12 @@
+capability: video.restore.remove-object
+version: 1.0.0
+summary: Remove a passer-by or anything else that moves through a shot, and show the real background behind it.
+inputs:
+  video: { type: Video, primary: true, description: "one shot without cuts, up to 30 seconds, where the background moves as one: a still, panning, zooming or shaking camera" }
+outputs:
+  video: { type: Video, primary: true, description: "the same shot with its sound" }
+settings:
+  box:    { type: string, default: "0.4,0.2 0.6,0.95", description: "x,y of two opposite corners of a box around all of it in the frame at 'at', as shares of the picture (0 to 1) or in pixels on a full-size thumbnail. Include its shadow" }
+  at:     { type: number, minimum: 0, maximum: 30, default: 0, description: "second at which the box was read; pick a frame where nothing else that moves touches it" }
+  margin: { type: number, minimum: 0, maximum: 0.1, default: 0, description: "extra room to clear around it, as a share of the longer side of the picture; raise it if a trace or a soft shadow stays" }
+deterministic: true

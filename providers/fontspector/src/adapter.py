@@ -50,6 +50,18 @@ def _count_checks(results):
     return total
 
 
+def _in_order(results):
+    """fontspector lists sections, checks and findings in a different order on every run; sort them."""
+    def finding(item):
+        return (str(item.get("code")), str(item.get("message")), json.dumps(item, sort_keys=True))
+    return {path: {section: sorted(({**check, "subresults": sorted(check.get("subresults") or [], key=finding)}
+                                    if isinstance(check, dict) else check for check in checks),
+                                   key=lambda check: str(check.get("check_id")) if isinstance(check, dict) else "")
+                   if isinstance(checks, list) else checks
+                   for section, checks in sorted(sections.items())} if isinstance(sections, dict) else sections
+            for path, sections in sorted(results.items())}
+
+
 def validate_qa(inp, s, out_dir):
     """Run fontspector and write its JSON report inside out_dir."""
     profile = s.get("profile", "universal")
@@ -102,6 +114,7 @@ def validate_qa(inp, s, out_dir):
             "or convert it with font.convert.desktop first"
         )
     worst = _worst_status(summary)
+    report["results"] = _in_order(results)
     report["worst_status"] = worst
     report["profile"] = profile
     report["font"] = inp
